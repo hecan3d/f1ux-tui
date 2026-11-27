@@ -70,6 +70,7 @@ public:
     static void append_bg(std::string& out, uint8_t r, uint8_t g, uint8_t b);
     static void append_reset(std::string& out);
     static void append_bold(std::string& out);
+    static bool supports_truecolor();
 
 private:
     bool initialized_ = false;

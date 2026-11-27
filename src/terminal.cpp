@@ -1,6 +1,7 @@
 #include "terminal.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #ifdef _WIN32
@@ -358,15 +359,72 @@ void Terminal::append_move(std::string& out, int row, int col) {
     if (n > 0) out.append(buf, static_cast<size_t>(n));
 }
 
+bool Terminal::supports_truecolor() {
+    static const bool cached = []() -> bool {
+#ifdef _WIN32
+        return true;
+#else
+        const char* ct = std::getenv("COLORTERM");
+        if (ct && (std::strcmp(ct, "truecolor") == 0 || std::strcmp(ct, "24bit") == 0)) {
+            return true;
+        }
+        const char* tp = std::getenv("TERM_PROGRAM");
+        if (tp && std::strcmp(tp, "Apple_Terminal") == 0) {
+            return false;
+        }
+#ifdef __APPLE__
+        return false;
+#else
+        return false;
+#endif
+#endif
+    }();
+    return cached;
+}
+
+static uint8_t rgb_to_xterm256(uint8_t r, uint8_t g, uint8_t b) {
+    // Grayscale ramp 232..255 (values 8, 18, ..., 238) or 16 (0,0,0) / 231 (255,255,255)
+    int max_c = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    int min_c = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    if (max_c - min_c <= 12) {
+        int avg = (static_cast<int>(r) + g + b) / 3;
+        if (avg < 4) return 16;
+        if (avg > 246) return 231;
+        int idx = (avg - 8 + 5) / 10;
+        if (idx < 0) idx = 0;
+        if (idx > 23) idx = 23;
+        return static_cast<uint8_t>(232 + idx);
+    }
+    auto to_cube = [](uint8_t v) -> int {
+        if (v < 48) return 0;
+        if (v < 115) return 1;
+        return (v - 35) / 40;
+    };
+    int ri = to_cube(r);
+    int gi = to_cube(g);
+    int bi = to_cube(b);
+    return static_cast<uint8_t>(16 + 36 * ri + 6 * gi + bi);
+}
+
 void Terminal::append_fg(std::string& out, uint8_t r, uint8_t g, uint8_t b) {
     char buf[32];
-    int n = std::snprintf(buf, sizeof(buf), "\x1b[38;2;%u;%u;%um", r, g, b);
+    int n = 0;
+    if (supports_truecolor()) {
+        n = std::snprintf(buf, sizeof(buf), "\x1b[38;2;%u;%u;%um", r, g, b);
+    } else {
+        n = std::snprintf(buf, sizeof(buf), "\x1b[38;5;%um", rgb_to_xterm256(r, g, b));
+    }
     if (n > 0) out.append(buf, static_cast<size_t>(n));
 }
 
 void Terminal::append_bg(std::string& out, uint8_t r, uint8_t g, uint8_t b) {
     char buf[32];
-    int n = std::snprintf(buf, sizeof(buf), "\x1b[48;2;%u;%u;%um", r, g, b);
+    int n = 0;
+    if (supports_truecolor()) {
+        n = std::snprintf(buf, sizeof(buf), "\x1b[48;2;%u;%u;%um", r, g, b);
+    } else {
+        n = std::snprintf(buf, sizeof(buf), "\x1b[48;5;%um", rgb_to_xterm256(r, g, b));
+    }
     if (n > 0) out.append(buf, static_cast<size_t>(n));
 }
 
