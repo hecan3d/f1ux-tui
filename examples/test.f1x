@@ -1,0 +1,31 @@
+import gfx
+import ml
+import math
+import mem
+
+# F1ux v1.1 TUI test file
+const MAX_ITEMS: i32 = 1024_i32
+
+@align(32)
+struct Particle:
+    pos: vec3
+    vel: vec3
+    mass: f32 = 1.0
+    flags: u8 = 0xFF_u8
+
+fn step_particle(p: ptr[Particle], dt: f32):
+    if p != null:
+        p.pos = p.pos + p.vel * dt
+    else:
+        pass
+
+fn main() -> i32:
+    let banner = """
+    F1ux Industrial TUI
+    Multiline string test
+    """
+    let arena = mem.Arena(64 * 1024)
+    let pt = arena.alloc[Particle](1)
+    print("Ready:", MAX_ITEMS, sizeof[Particle]())
+    arena.destroy()
+    return 0
