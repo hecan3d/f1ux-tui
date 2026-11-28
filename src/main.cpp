@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
         return run_self_test(argv[2]);
     }
 
-    std::string initial_path = ".";
+    std::string initial_path;
     if (argc > 1) {
         initial_path = argv[1];
     }

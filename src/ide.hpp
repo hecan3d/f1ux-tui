@@ -2,13 +2,23 @@
 
 #include "editor.hpp"
 #include "file_tree.hpp"
+#include "project.hpp"
 #include "runner.hpp"
 #include "terminal.hpp"
+#include "toolchain.hpp"
 
+#include <atomic>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace f1ux_tui {
+
+enum class ScreenMode {
+    Welcome = 0,
+    Workspace
+};
 
 enum class FocusPane {
     Editor = 0,
@@ -21,12 +31,18 @@ enum class ModalKind {
     ConfirmQuit,
     CreateFile,
     RenameFile,
-    ConfirmDelete
+    ConfirmDelete,
+    CreateProject,
+    OpenPath,
+    FindText,
+    GotoLine,
+    InstallCompiler
 };
 
 class Ide {
 public:
     explicit Ide(const std::string& initial_path);
+    ~Ide();
 
     int run();
 
@@ -35,7 +51,9 @@ private:
     Editor editor_;
     FileTree tree_;
     CommandRunner runner_;
+    ProjectConfig project_;
 
+    ScreenMode screen_ = ScreenMode::Welcome;
     FocusPane focus_ = FocusPane::Editor;
     bool show_tree_ = true;
     bool running_ = true;
@@ -48,15 +66,39 @@ private:
 
     ModalKind modal_ = ModalKind::None;
     std::string modal_input_;
+    std::string last_search_;
+
+    // Welcome screen state
+    std::vector<std::string> recent_projects_;
+    int welcome_sel_ = 0;
+
+    // Toolchain & Updates
+    std::string f1ux_bin_;
+    bool installing_compiler_ = false;
+    UpdateInfo update_info_;
+    std::atomic<bool> update_checking_{false};
+    std::atomic<bool> update_ready_{false};
+    std::mutex update_mutex_;
+    UpdateInfo pending_update_;
+    std::thread update_thread_;
+
+    void open_path(const std::string& path);
+    void start_update_check();
+    void poll_update_check();
+    void start_compiler_install();
+    bool ensure_compiler_ready();
+    std::string quoted_f1ux() const;
 
     void handle_event(const KeyEvent& ev);
+    void handle_welcome_event(const KeyEvent& ev);
+    void handle_welcome_mouse(const KeyEvent& ev);
     void handle_modal_event(const KeyEvent& ev);
     void handle_mouse_event(const KeyEvent& ev);
     void handle_tree_event(const KeyEvent& ev);
     void handle_editor_event(const KeyEvent& ev);
     void handle_terminal_event(const KeyEvent& ev);
 
-    int editor_gutter_width() const;
+    void activate_welcome_item(int idx);
 
     void action_save_and_check();
     void action_run();
@@ -68,6 +110,7 @@ private:
     void poll_runner();
 
     void render();
+    void render_welcome(std::string& out, int w, int h);
     void render_box(std::string& out, int x, int y, int w, int h, const std::string& title, bool active);
     void render_tree(std::string& out, int x, int y, int w, int h);
     void render_editor(std::string& out, int x, int y, int w, int h, int& out_cursor_r, int& out_cursor_c, bool& out_cursor_vis);
@@ -75,6 +118,7 @@ private:
     void render_status_bar(std::string& out, int y, int w);
     void render_modal(std::string& out, int screen_w, int screen_h, int& out_cursor_r, int& out_cursor_c, bool& out_cursor_vis);
 
+    int editor_gutter_width() const;
     std::string project_working_dir() const;
     bool has_project_file() const;
 };

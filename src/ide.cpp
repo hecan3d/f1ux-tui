@@ -2,6 +2,7 @@
 #include "syntax.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <filesystem>
 
@@ -26,6 +27,8 @@ constexpr ColorRGB kFgErr      {248,  81,  73}; // #F85149
 constexpr ColorRGB kFgOk       { 63, 185,  80}; // #3FB950
 constexpr ColorRGB kFgF1ux     {121, 192, 255}; // #79C0FF
 
+constexpr int kWelcomeActionCount = 4;
+
 void append_utf8_substr_padded(std::string& out, const std::string& s, int start_char, int max_cols) {
     if (max_cols <= 0) return;
     size_t byte_pos = Editor::utf8_byte_offset(s, start_char);
@@ -48,27 +51,87 @@ void append_utf8_substr_padded(std::string& out, const std::string& s, int start
     }
 }
 
+bool is_f1xproj_path(const fs::path& p) {
+    std::string ext = p.extension().string();
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return ext == ".f1xproj";
+}
+
 } // namespace
 
 Ide::Ide(const std::string& initial_path) {
-    std::string target = initial_path.empty() ? "." : initial_path;
+    recent_projects_ = RecentProjects::load();
+    f1ux_bin_ = Toolchain::find_f1ux_binary();
+    start_update_check();
+
+    if (!initial_path.empty()) {
+        open_path(initial_path);
+    } else {
+        screen_ = ScreenMode::Welcome;
+    }
+
+    append_term_line("F1ux TUI IDE v" + std::string(kAppVersion) + " ready. Ctrl+S: Check | F5: Run | F6: Rel | F7: Bench | Ctrl+F: Find | Ctrl+H: Home");
+}
+
+Ide::~Ide() {
+    if (update_thread_.joinable()) {
+        update_thread_.join();
+    }
+}
+
+void Ide::open_path(const std::string& path) {
     std::error_code ec;
-    fs::path p(target);
-    if (fs::is_directory(p, ec)) {
-        tree_.set_root(p.string());
-        // Try opening src/main.f1x or first .f1x file if present
-        fs::path main_f1x = p / "src" / "main.f1x";
-        if (fs::exists(main_f1x, ec)) {
-            std::string err;
-            editor_.load_file(main_f1x.string(), err);
+    fs::path p(path);
+    project_ = ProjectConfig{};
+
+    if (fs::is_regular_file(p, ec) && is_f1xproj_path(p)) {
+        std::string err;
+        if (load_f1xproj(p.string(), project_, err)) {
+            tree_.set_root(project_.root_dir);
+            fs::path entry_p = fs::path(project_.root_dir) / project_.entry;
+            if (fs::exists(entry_p, ec)) {
+                editor_.load_file(entry_p.string(), err);
+            } else {
+                editor_.new_file(entry_p.string());
+            }
+            RecentProjects::add(p.string());
+            recent_projects_ = RecentProjects::load();
+            status_msg_ = "Project: " + project_.name + " (" + project_.entry + ")";
         } else {
-            for (const auto& e : tree_.entries()) {
-                if (!e.is_dir && e.is_f1ux_file) {
-                    std::string err;
-                    editor_.load_file(e.full_path, err);
-                    break;
+            status_msg_ = err;
+        }
+    } else if (fs::is_directory(p, ec)) {
+        tree_.set_root(p.string());
+        fs::path proj_file = p / "project.f1xproj";
+        if (fs::exists(proj_file, ec)) {
+            std::string err;
+            if (load_f1xproj(proj_file.string(), project_, err)) {
+                fs::path entry_p = fs::path(project_.root_dir) / project_.entry;
+                if (fs::exists(entry_p, ec)) {
+                    editor_.load_file(entry_p.string(), err);
+                } else {
+                    editor_.new_file(entry_p.string());
+                }
+                RecentProjects::add(proj_file.string());
+                recent_projects_ = RecentProjects::load();
+                status_msg_ = "Project: " + project_.name;
+            }
+        } else {
+            fs::path main_f1x = p / "src" / "main.f1x";
+            if (fs::exists(main_f1x, ec)) {
+                std::string err;
+                editor_.load_file(main_f1x.string(), err);
+            } else {
+                for (const auto& e : tree_.entries()) {
+                    if (!e.is_dir && e.is_f1ux_file) {
+                        std::string err;
+                        editor_.load_file(e.full_path, err);
+                        break;
+                    }
                 }
             }
+            RecentProjects::add(p.string());
+            recent_projects_ = RecentProjects::load();
         }
     } else {
         fs::path parent = p.has_parent_path() ? p.parent_path() : fs::path(".");
@@ -78,13 +141,77 @@ Ide::Ide(const std::string& initial_path) {
             std::string err;
             if (!editor_.load_file(p.string(), err)) {
                 status_msg_ = err;
+            } else {
+                RecentProjects::add(p.string());
+                recent_projects_ = RecentProjects::load();
             }
         } else {
             editor_.new_file(p.string());
         }
     }
 
-    append_term_line("F1ux TUI IDE ready. Ctrl+S: Check | F5: Run | F6: Release | F7: Bench | Ctrl+B: Tree | F1: Switch Pane");
+    screen_ = ScreenMode::Workspace;
+    focus_ = FocusPane::Editor;
+    follow_cursor_ = true;
+}
+
+void Ide::start_update_check() {
+    if (update_checking_.load()) return;
+    if (update_thread_.joinable()) update_thread_.join();
+    update_checking_.store(true);
+    update_info_.message = "Checking for updates...";
+    update_thread_ = std::thread([this]() {
+        UpdateInfo res = Toolchain::check_for_updates();
+        {
+            std::lock_guard<std::mutex> lock(update_mutex_);
+            pending_update_ = std::move(res);
+            update_ready_.store(true);
+        }
+        update_checking_.store(false);
+    });
+}
+
+void Ide::poll_update_check() {
+    if (!update_ready_.load()) return;
+    std::lock_guard<std::mutex> lock(update_mutex_);
+    if (!update_ready_.load()) return;
+    update_info_ = std::move(pending_update_);
+    update_ready_.store(false);
+    if (update_info_.update_available) {
+        status_msg_ = update_info_.message;
+        append_term_line("[UPDATE] " + update_info_.message);
+    }
+    needs_redraw_ = true;
+}
+
+void Ide::start_compiler_install() {
+    if (runner_.is_running()) {
+        status_msg_ = "Another command is already running";
+        return;
+    }
+    installing_compiler_ = true;
+    status_msg_ = "Cloning & building f1ux compiler from GitHub...";
+    append_term_line("[TOOLCHAIN] Installing f1ux from https://github.com/hecan3d/f1ux.git ...");
+    runner_.run_async(Toolchain::build_install_command(), "", false);
+}
+
+bool Ide::ensure_compiler_ready() {
+    if (f1ux_bin_.empty()) {
+        f1ux_bin_ = Toolchain::find_f1ux_binary();
+    }
+    if (!f1ux_bin_.empty()) return true;
+
+    modal_ = ModalKind::InstallCompiler;
+    status_msg_ = "f1ux compiler not found";
+    return false;
+}
+
+std::string Ide::quoted_f1ux() const {
+    if (f1ux_bin_.empty()) return "f1ux";
+    if (f1ux_bin_.find(' ') != std::string::npos) {
+        return "\"" + f1ux_bin_ + "\"";
+    }
+    return f1ux_bin_;
 }
 
 int Ide::run() {
@@ -95,6 +222,7 @@ int Ide::run() {
 
     while (running_) {
         poll_runner();
+        poll_update_check();
 
         if (needs_redraw_) {
             render();
@@ -133,6 +261,25 @@ void Ide::poll_runner() {
         append_term_line(ln);
     }
 
+    if (installing_compiler_) {
+        installing_compiler_ = false;
+        if (res.exit_code == 0) {
+            f1ux_bin_ = Toolchain::find_f1ux_binary();
+            if (!f1ux_bin_.empty()) {
+                status_msg_ = "f1ux compiler built: " + f1ux_bin_;
+                append_term_line("[OK] Compiler ready: " + f1ux_bin_);
+            } else {
+                status_msg_ = "Build finished, but f1ux binary not found";
+                append_term_line("[ERR] Build finished, binary not found in ~/.f1ux");
+            }
+        } else {
+            status_msg_ = "Compiler build failed (exit " + std::to_string(res.exit_code) + ")";
+            append_term_line("[ERR] Compiler build failed. Check git/cmake/C++ toolchain.");
+        }
+        needs_redraw_ = true;
+        return;
+    }
+
     if (res.is_check) {
         editor_.clear_errors();
         for (const auto& d : res.diagnostics) {
@@ -158,6 +305,7 @@ void Ide::poll_runner() {
 }
 
 std::string Ide::project_working_dir() const {
+    if (project_.loaded && !project_.root_dir.empty()) return project_.root_dir;
     if (!tree_.root().empty()) return tree_.root();
     if (!editor_.file_path().empty()) {
         return fs::path(editor_.file_path()).parent_path().string();
@@ -167,7 +315,7 @@ std::string Ide::project_working_dir() const {
 
 bool Ide::has_project_file() const {
     std::error_code ec;
-    return fs::exists(fs::path(project_working_dir()) / "project.f1xproj", ec);
+    return project_.loaded || fs::exists(fs::path(project_working_dir()) / "project.f1xproj", ec);
 }
 
 void Ide::action_save_and_check() {
@@ -183,8 +331,10 @@ void Ide::action_save_and_check() {
         append_term_line("[ERR] " + err);
         return;
     }
+    if (!ensure_compiler_ready()) return;
+
     status_msg_ = "Saved. Running f1ux check...";
-    std::string cmd = "f1ux check \"" + editor_.file_path() + "\"";
+    std::string cmd = quoted_f1ux() + " check \"" + editor_.file_path() + "\"";
     runner_.run_async(cmd, project_working_dir(), true);
 }
 
@@ -196,13 +346,15 @@ void Ide::action_run() {
             return;
         }
     }
+    if (!ensure_compiler_ready()) return;
+
     std::string cmd;
     if (has_project_file()) {
-        cmd = "f1ux run";
+        cmd = quoted_f1ux() + " run";
     } else if (!editor_.file_path().empty()) {
-        cmd = "f1ux run \"" + editor_.file_path() + "\"";
+        cmd = quoted_f1ux() + " run \"" + editor_.file_path() + "\"";
     } else {
-        cmd = "f1ux run";
+        cmd = quoted_f1ux() + " run";
     }
     status_msg_ = "Running...";
     runner_.run_async(cmd, project_working_dir(), false);
@@ -213,8 +365,10 @@ void Ide::action_build_release() {
         std::string err;
         editor_.save_file(err);
     }
+    if (!ensure_compiler_ready()) return;
+
     status_msg_ = "Building release...";
-    runner_.run_async("f1ux build --release", project_working_dir(), false);
+    runner_.run_async(quoted_f1ux() + " build --release", project_working_dir(), false);
 }
 
 void Ide::action_bench() {
@@ -226,13 +380,15 @@ void Ide::action_bench() {
         std::string err;
         editor_.save_file(err);
     }
+    if (!ensure_compiler_ready()) return;
+
     status_msg_ = "Benchmarking...";
-    std::string cmd = "f1ux bench \"" + editor_.file_path() + "\"";
+    std::string cmd = quoted_f1ux() + " bench \"" + editor_.file_path() + "\"";
     runner_.run_async(cmd, project_working_dir(), false);
 }
 
 void Ide::action_quit() {
-    if (editor_.is_dirty()) {
+    if (screen_ == ScreenMode::Workspace && editor_.is_dirty()) {
         modal_ = ModalKind::ConfirmQuit;
         modal_input_.clear();
     } else {
@@ -246,6 +402,20 @@ void Ide::handle_event(const KeyEvent& ev) {
         return;
     }
 
+    if (ev.key == Key::CtrlChar && ev.ctrl == 'Q') {
+        action_quit();
+        return;
+    }
+
+    if (screen_ == ScreenMode::Welcome) {
+        if (ev.key == Key::MouseDown || ev.key == Key::MouseWheelUp || ev.key == Key::MouseWheelDown) {
+            handle_welcome_mouse(ev);
+            return;
+        }
+        handle_welcome_event(ev);
+        return;
+    }
+
     if (ev.key == Key::MouseDown || ev.key == Key::MouseDrag ||
         ev.key == Key::MouseUp || ev.key == Key::MouseWheelUp ||
         ev.key == Key::MouseWheelDown) {
@@ -253,10 +423,24 @@ void Ide::handle_event(const KeyEvent& ev) {
         return;
     }
 
-    // Global shortcuts
+    // Global Workspace shortcuts
     if (ev.key == Key::CtrlChar) {
-        if (ev.ctrl == 'Q') { action_quit(); return; }
+        if (ev.ctrl == 'H') {
+            screen_ = ScreenMode::Welcome;
+            recent_projects_ = RecentProjects::load();
+            return;
+        }
         if (ev.ctrl == 'S') { action_save_and_check(); return; }
+        if (ev.ctrl == 'F') {
+            modal_ = ModalKind::FindText;
+            modal_input_ = last_search_;
+            return;
+        }
+        if (ev.ctrl == 'G') {
+            modal_ = ModalKind::GotoLine;
+            modal_input_.clear();
+            return;
+        }
         if (ev.ctrl == 'B') {
             show_tree_ = !show_tree_;
             if (!show_tree_ && focus_ == FocusPane::Tree) {
@@ -264,6 +448,14 @@ void Ide::handle_event(const KeyEvent& ev) {
             }
             return;
         }
+    }
+    if (ev.key == Key::F3 && !last_search_.empty()) {
+        if (!editor_.find_next(last_search_, true)) {
+            status_msg_ = "Not found: " + last_search_;
+        } else {
+            follow_cursor_ = true;
+        }
+        return;
     }
     if (ev.key == Key::F5) { action_run(); return; }
     if (ev.key == Key::F6) { action_build_release(); return; }
@@ -286,6 +478,82 @@ void Ide::handle_event(const KeyEvent& ev) {
     }
 }
 
+void Ide::activate_welcome_item(int idx) {
+    if (idx == 0) {
+        modal_ = ModalKind::CreateProject;
+        modal_input_ = "my_f1ux_app";
+    } else if (idx == 1) {
+        modal_ = ModalKind::OpenPath;
+        modal_input_.clear();
+    } else if (idx == 2) {
+        start_update_check();
+    } else if (idx == 3) {
+        start_compiler_install();
+    } else {
+        int rec_idx = idx - kWelcomeActionCount;
+        if (rec_idx >= 0 && rec_idx < static_cast<int>(recent_projects_.size())) {
+            open_path(recent_projects_[rec_idx]);
+        }
+    }
+}
+
+void Ide::handle_welcome_event(const KeyEvent& ev) {
+    int total_items = kWelcomeActionCount + static_cast<int>(recent_projects_.size());
+    if (ev.key == Key::Up) {
+        welcome_sel_ = (welcome_sel_ > 0) ? welcome_sel_ - 1 : total_items - 1;
+        return;
+    }
+    if (ev.key == Key::Down) {
+        welcome_sel_ = (welcome_sel_ + 1) % total_items;
+        return;
+    }
+    if (ev.key == Key::Enter) {
+        activate_welcome_item(welcome_sel_);
+        return;
+    }
+    if (ev.key == Key::Escape && !editor_.file_path().empty()) {
+        screen_ = ScreenMode::Workspace;
+        return;
+    }
+}
+
+void Ide::handle_welcome_mouse(const KeyEvent& ev) {
+    TermSize sz = term_.size();
+    int total_items = kWelcomeActionCount + static_cast<int>(recent_projects_.size());
+    if (ev.key == Key::MouseWheelUp) {
+        welcome_sel_ = std::max(0, welcome_sel_ - 1);
+        return;
+    }
+    if (ev.key == Key::MouseWheelDown) {
+        welcome_sel_ = std::min(total_items - 1, welcome_sel_ + 1);
+        return;
+    }
+    if (ev.key == Key::MouseDown) {
+        // Compute same layout coordinates as render_welcome
+        int box_w = std::min(72, sz.width - 4);
+        int box_x = (sz.width - box_w) / 2;
+        int logo_h = 6;
+        int menu_y = std::max(2, (sz.height - (logo_h + 14)) / 2) + logo_h + 3;
+        if (ev.mouse_x >= box_x && ev.mouse_x < box_x + box_w) {
+            for (int i = 0; i < kWelcomeActionCount; ++i) {
+                if (ev.mouse_y == menu_y + i) {
+                    welcome_sel_ = i;
+                    activate_welcome_item(i);
+                    return;
+                }
+            }
+            int rec_y = menu_y + kWelcomeActionCount + 2;
+            for (int i = 0; i < static_cast<int>(recent_projects_.size()); ++i) {
+                if (ev.mouse_y == rec_y + i) {
+                    welcome_sel_ = kWelcomeActionCount + i;
+                    activate_welcome_item(welcome_sel_);
+                    return;
+                }
+            }
+        }
+    }
+}
+
 void Ide::handle_mouse_event(const KeyEvent& ev) {
     TermSize sz = term_.size();
     int w = sz.width;
@@ -293,14 +561,12 @@ void Ide::handle_mouse_event(const KeyEvent& ev) {
     int work_h = std::max(6, h - 1);
     int tree_w = show_tree_ ? std::max(18, w / 5) : 0;
     int right_x = tree_w;
-    int right_w = w - tree_w;
     int term_h = std::max(5, work_h / 4);
     int ed_h = std::max(4, work_h - term_h);
 
     int mx = ev.mouse_x;
     int my = ev.mouse_y;
 
-    // Scroll wheel
     if (ev.key == Key::MouseWheelUp || ev.key == Key::MouseWheelDown) {
         int delta = (ev.key == Key::MouseWheelUp) ? -3 : 3;
         if (show_tree_ && mx < tree_w && my < work_h) {
@@ -319,7 +585,6 @@ void Ide::handle_mouse_event(const KeyEvent& ev) {
         return;
     }
 
-    // Click in Tree
     if (ev.key == Key::MouseDown && show_tree_ && mx < tree_w && my < work_h) {
         focus_ = FocusPane::Tree;
         int inner_row = my - 1;
@@ -331,11 +596,14 @@ void Ide::handle_mouse_event(const KeyEvent& ev) {
                 if (e) {
                     if (e->is_dir) {
                         tree_.toggle_expand_selected();
+                    } else if (is_f1xproj_path(fs::path(e->full_path))) {
+                        open_path(e->full_path);
                     } else {
                         std::string err;
                         if (editor_.load_file(e->full_path, err)) {
                             status_msg_ = "Opened " + e->name;
                             focus_ = FocusPane::Editor;
+                            follow_cursor_ = true;
                         } else {
                             status_msg_ = err;
                         }
@@ -346,13 +614,11 @@ void Ide::handle_mouse_event(const KeyEvent& ev) {
         return;
     }
 
-    // Click in Terminal
     if (ev.key == Key::MouseDown && mx >= right_x && my >= ed_h && my < work_h) {
         focus_ = FocusPane::Terminal;
         return;
     }
 
-    // Click or Drag in Editor
     if ((ev.key == Key::MouseDown && mx >= right_x && my < ed_h) ||
         (ev.key == Key::MouseDrag && focus_ == FocusPane::Editor)) {
         focus_ = FocusPane::Editor;
@@ -401,6 +667,19 @@ void Ide::handle_modal_event(const KeyEvent& ev) {
         return;
     }
 
+    if (modal_ == ModalKind::InstallCompiler) {
+        if (ev.key == Key::Char && !ev.utf8.empty()) {
+            char c = static_cast<char>(std::tolower(static_cast<unsigned char>(ev.utf8[0])));
+            if (c == 'y') {
+                modal_ = ModalKind::None;
+                start_compiler_install();
+            } else if (c == 'n') {
+                modal_ = ModalKind::None;
+            }
+        }
+        return;
+    }
+
     if (modal_ == ModalKind::ConfirmDelete) {
         if (ev.key == Key::Char && !ev.utf8.empty()) {
             char c = static_cast<char>(std::tolower(static_cast<unsigned char>(ev.utf8[0])));
@@ -419,7 +698,6 @@ void Ide::handle_modal_event(const KeyEvent& ev) {
         return;
     }
 
-    // Text input modals (CreateFile / RenameFile)
     if (ev.key == Key::Enter) {
         std::string err;
         std::string out_path;
@@ -436,6 +714,33 @@ void Ide::handle_modal_event(const KeyEvent& ev) {
                 status_msg_ = "Renamed to " + fs::path(out_path).filename().string();
             } else {
                 status_msg_ = err;
+            }
+        } else if (modal_ == ModalKind::CreateProject) {
+            std::string entry_path;
+            if (create_f1ux_project(modal_input_, "", entry_path, err)) {
+                open_path((fs::path(modal_input_) / "project.f1xproj").string());
+            } else {
+                status_msg_ = err;
+            }
+        } else if (modal_ == ModalKind::OpenPath) {
+            if (!modal_input_.empty()) {
+                open_path(modal_input_);
+            }
+        } else if (modal_ == ModalKind::FindText) {
+            last_search_ = modal_input_;
+            if (!editor_.find_next(last_search_, false)) {
+                status_msg_ = "Not found: " + last_search_;
+            } else {
+                follow_cursor_ = true;
+                status_msg_ = "Found: " + last_search_;
+            }
+        } else if (modal_ == ModalKind::GotoLine) {
+            int ln = 0;
+            try { ln = std::stoi(modal_input_); } catch (...) {}
+            if (ln > 0) {
+                editor_.goto_line(ln);
+                follow_cursor_ = true;
+                status_msg_ = "Line " + std::to_string(ln);
             }
         }
         modal_ = ModalKind::None;
@@ -470,11 +775,14 @@ void Ide::handle_tree_event(const KeyEvent& ev) {
         if (!e) return;
         if (e->is_dir) {
             tree_.toggle_expand_selected();
+        } else if (is_f1xproj_path(fs::path(e->full_path))) {
+            open_path(e->full_path);
         } else {
             std::string err;
             if (editor_.load_file(e->full_path, err)) {
                 status_msg_ = "Opened " + e->name;
                 focus_ = FocusPane::Editor;
+                follow_cursor_ = true;
             } else {
                 status_msg_ = err;
             }
@@ -567,12 +875,130 @@ void Ide::handle_terminal_event(const KeyEvent& ev) {
     if (ev.key == Key::PageDown) term_scroll_ = std::min(std::max(0, static_cast<int>(term_lines_.size()) - 1), term_scroll_ + 10);
 }
 
+void Ide::render_welcome(std::string& out, int w, int h) {
+    // Fill background
+    Terminal::append_bg(out, kBgMain.r, kBgMain.g, kBgMain.b);
+    for (int r = 0; r < h; ++r) {
+        Terminal::append_move(out, r, 0);
+        out.append(static_cast<size_t>(w), ' ');
+    }
+
+    static const char* kLogo[] = {
+        "  ███████╗ ██╗ ██╗   ██╗ ██╗  ██╗",
+        "  ██╔════╝███║ ██║   ██║ ╚██╗██╔╝",
+        "  █████╗  ╚██║ ██║   ██║  ╚███╔╝ ",
+        "  ██╔══╝   ██║ ██║   ██║  ██╔██╗ ",
+        "  ██║      ██║ ╚██████╔╝ ██╔╝ ██╗",
+        "  ╚═╝      ╚═╝  ╚═════╝  ╚═╝  ╚═╝"
+    };
+    const int logo_h = 6;
+    int top_y = std::max(2, (h - (logo_h + 14)) / 2);
+
+    for (int i = 0; i < logo_h; ++i) {
+        int len = Editor::utf8_char_count(kLogo[i]);
+        int lx = std::max(0, (w - len) / 2);
+        Terminal::append_move(out, top_y + i, lx);
+        Terminal::append_fg(out, (i < 3) ? kFgAccent.r : kFgF1ux.r,
+                                 (i < 3) ? kFgAccent.g : kFgF1ux.g,
+                                 (i < 3) ? kFgAccent.b : kFgF1ux.b);
+        out.append(kLogo[i]);
+    }
+
+    std::string subtitle = std::string("F1UX TERMINAL IDE  v") + kAppVersion + "  //  INDUSTRIAL SYSTEMS EDITION";
+    int sub_x = std::max(0, (w - Editor::utf8_char_count(subtitle)) / 2);
+    Terminal::append_move(out, top_y + logo_h + 1, sub_x);
+    Terminal::append_fg(out, kFgMuted.r, kFgMuted.g, kFgMuted.b);
+    out.append(subtitle);
+
+    int box_w = std::min(72, w - 4);
+    int box_x = (w - box_w) / 2;
+    int menu_y = top_y + logo_h + 3;
+
+    const char* actions[kWelcomeActionCount] = {
+        " [+] Create New F1ux Project ",
+        " [>] Open Project / .f1xproj / File ",
+        " [R] Check for Updates ",
+        " [I] Install / Build f1ux Compiler (GitHub) "
+    };
+
+    for (int i = 0; i < kWelcomeActionCount; ++i) {
+        bool sel = (welcome_sel_ == i);
+        Terminal::append_move(out, menu_y + i, box_x);
+        ColorRGB bg = sel ? kBgSelect : kBgPanel;
+        ColorRGB fg = sel ? kFgAccent : kFgMain;
+        Terminal::append_bg(out, bg.r, bg.g, bg.b);
+        Terminal::append_fg(out, fg.r, fg.g, fg.b);
+        if (sel) Terminal::append_bold(out);
+        std::string label = (sel ? "▸ " : "  ") + std::string(actions[i]);
+        append_utf8_substr_padded(out, label, 0, box_w);
+        Terminal::append_reset(out);
+        Terminal::append_bg(out, kBgMain.r, kBgMain.g, kBgMain.b);
+    }
+
+    // Recent projects
+    int rec_header_y = menu_y + kWelcomeActionCount + 1;
+    Terminal::append_move(out, rec_header_y, box_x);
+    Terminal::append_fg(out, kFgMuted.r, kFgMuted.g, kFgMuted.b);
+    out.append("RECENT PROJECTS:");
+
+    int rec_y = rec_header_y + 1;
+    if (recent_projects_.empty()) {
+        Terminal::append_move(out, rec_y, box_x);
+        Terminal::append_fg(out, kFgMuted.r, kFgMuted.g, kFgMuted.b);
+        out.append("  (no recent projects yet)");
+    } else {
+        for (int i = 0; i < static_cast<int>(recent_projects_.size()); ++i) {
+            if (rec_y + i >= h - 4) break;
+            int idx = kWelcomeActionCount + i;
+            bool sel = (welcome_sel_ == idx);
+            Terminal::append_move(out, rec_y + i, box_x);
+            ColorRGB bg = sel ? kBgSelect : kBgMain;
+            ColorRGB fg = sel ? kFgF1ux : kFgMain;
+            Terminal::append_bg(out, bg.r, bg.g, bg.b);
+            Terminal::append_fg(out, fg.r, fg.g, fg.b);
+            std::string label = (sel ? "▸ " : "  ") + recent_projects_[i];
+            append_utf8_substr_padded(out, label, 0, box_w);
+        }
+    }
+
+    // Bottom info: Compiler + Update status
+    int info_y = h - 3;
+    Terminal::append_move(out, info_y, box_x);
+    Terminal::append_bg(out, kBgMain.r, kBgMain.g, kBgMain.b);
+    if (installing_compiler_) {
+        Terminal::append_fg(out, kFgAccent.r, kFgAccent.g, kFgAccent.b);
+        out.append("Compiler: installing/building from hecan3d/f1ux...");
+    } else if (!f1ux_bin_.empty()) {
+        Terminal::append_fg(out, kFgOk.r, kFgOk.g, kFgOk.b);
+        out.append("Compiler: " + f1ux_bin_);
+    } else {
+        Terminal::append_fg(out, kFgErr.r, kFgErr.g, kFgErr.b);
+        out.append("Compiler: NOT FOUND (select Install above to clone & build)");
+    }
+
+    Terminal::append_move(out, info_y + 1, box_x);
+    if (update_info_.update_available) {
+        Terminal::append_fg(out, kFgAccent.r, kFgAccent.g, kFgAccent.b);
+    } else {
+        Terminal::append_fg(out, kFgMuted.r, kFgMuted.g, kFgMuted.b);
+    }
+    std::string upd = update_info_.message.empty() ? ("Version: v" + std::string(kAppVersion)) : update_info_.message;
+    if (!status_msg_.empty()) upd += "  |  " + status_msg_;
+    append_utf8_substr_padded(out, upd, 0, box_w);
+
+    // Status bar
+    Terminal::append_move(out, h - 1, 0);
+    Terminal::append_bg(out, kBgStatus.r, kBgStatus.g, kBgStatus.b);
+    Terminal::append_fg(out, kFgMuted.r, kFgMuted.g, kFgMuted.b);
+    std::string hint = " Up/Down/Click: Select  |  Enter: Open  |  Ctrl+Q: Quit ";
+    append_utf8_substr_padded(out, hint, 0, w);
+}
+
 void Ide::render_box(std::string& out, int x, int y, int w, int h, const std::string& title, bool active) {
     if (w < 2 || h < 2) return;
     ColorRGB bc = active ? kBorderAct : kBorderNorm;
     ColorRGB bg = kBgPanel;
 
-    // Top border
     Terminal::append_move(out, y, x);
     Terminal::append_bg(out, bg.r, bg.g, bg.b);
     Terminal::append_fg(out, bc.r, bc.g, bc.b);
@@ -596,7 +1022,6 @@ void Ide::render_box(std::string& out, int x, int y, int w, int h, const std::st
     }
     out.append("┐");
 
-    // Sides
     for (int r = 1; r < h - 1; ++r) {
         Terminal::append_move(out, y + r, x);
         out.append("│");
@@ -604,7 +1029,6 @@ void Ide::render_box(std::string& out, int x, int y, int w, int h, const std::st
         out.append("│");
     }
 
-    // Bottom border
     Terminal::append_move(out, y + h - 1, x);
     out.append("└");
     for (int i = 0; i < inner_w; ++i) out.append("─");
@@ -612,7 +1036,8 @@ void Ide::render_box(std::string& out, int x, int y, int w, int h, const std::st
 }
 
 void Ide::render_tree(std::string& out, int x, int y, int w, int h) {
-    render_box(out, x, y, w, h, "PROJECT", focus_ == FocusPane::Tree);
+    std::string title = project_.loaded ? ("PROJECT: " + project_.name) : "PROJECT";
+    render_box(out, x, y, w, h, title, focus_ == FocusPane::Tree);
     int inner_w = w - 2;
     int inner_h = h - 2;
     if (inner_w <= 0 || inner_h <= 0) return;
@@ -697,7 +1122,6 @@ void Ide::render_editor(std::string& out, int x, int y, int w, int h, int& out_c
             bool has_err = errors.count(line_idx + 1) > 0;
             ColorRGB row_bg = is_cur ? kBgCurLine : kBgMain;
 
-            // Gutter
             Terminal::append_bg(out, row_bg.r, row_bg.g, row_bg.b);
             if (has_err) {
                 Terminal::append_fg(out, kFgErr.r, kFgErr.g, kFgErr.b);
@@ -720,7 +1144,6 @@ void Ide::render_editor(std::string& out, int x, int y, int w, int h, int& out_c
             Terminal::append_fg(out, kBorderNorm.r, kBorderNorm.g, kBorderNorm.b);
             out.append("│");
 
-            // Code line with syntax highlighting and selection
             const std::string& ln = lines[line_idx];
             highlight_f1ux_line(ln, ml_states[line_idx], tokens);
 
@@ -821,7 +1244,7 @@ void Ide::render_terminal(std::string& out, int x, int y, int w, int h) {
                 fg = kFgErr;
             } else if (ln.rfind("[OK]", 0) == 0) {
                 fg = kFgOk;
-            } else if (ln.rfind("$ ", 0) == 0) {
+            } else if (ln.rfind("$ ", 0) == 0 || ln.rfind("[TOOLCHAIN]", 0) == 0 || ln.rfind("[UPDATE]", 0) == 0) {
                 fg = kFgAccent;
             }
             Terminal::append_fg(out, fg.r, fg.g, fg.b);
@@ -845,7 +1268,7 @@ void Ide::render_status_bar(std::string& out, int y, int w) {
         left += "  |  " + status_msg_;
     }
 
-    std::string right = "^S Check  F5 Run  F6 Rel  F7 Bench  ^B Tree  F1 Pane  ^Q Quit ";
+    std::string right = "^S Check  F5 Run  F6 Rel  F7 Bench  ^F Find  ^H Home  ^Q Quit ";
     int left_chars = Editor::utf8_char_count(left);
     int right_chars = Editor::utf8_char_count(right);
 
@@ -860,7 +1283,7 @@ void Ide::render_status_bar(std::string& out, int y, int w) {
 }
 
 void Ide::render_modal(std::string& out, int screen_w, int screen_h, int& out_cursor_r, int& out_cursor_c, bool& out_cursor_vis) {
-    int mw = std::min(56, screen_w - 4);
+    int mw = std::min(62, screen_w - 4);
     int mh = 5;
     int mx = (screen_w - mw) / 2;
     int my = (screen_h - mh) / 2;
@@ -875,6 +1298,10 @@ void Ide::render_modal(std::string& out, int screen_w, int screen_h, int& out_cu
             title = "UNSAVED CHANGES";
             prompt = "Save changes before exit? [Y]es / [N]o / [Esc] Cancel";
             break;
+        case ModalKind::InstallCompiler:
+            title = "COMPILER NOT FOUND";
+            prompt = "Clone & build f1ux from GitHub? [Y]es / [N]o";
+            break;
         case ModalKind::ConfirmDelete:
             title = "DELETE";
             prompt = "Delete selected item? [Y]es / [N]o";
@@ -887,6 +1314,26 @@ void Ide::render_modal(std::string& out, int screen_w, int screen_h, int& out_cu
         case ModalKind::RenameFile:
             title = "RENAME";
             prompt = "New name: " + modal_input_;
+            text_input = true;
+            break;
+        case ModalKind::CreateProject:
+            title = "CREATE PROJECT";
+            prompt = "Project dir: " + modal_input_;
+            text_input = true;
+            break;
+        case ModalKind::OpenPath:
+            title = "OPEN PROJECT / FILE";
+            prompt = "Path: " + modal_input_;
+            text_input = true;
+            break;
+        case ModalKind::FindText:
+            title = "FIND";
+            prompt = "Search: " + modal_input_;
+            text_input = true;
+            break;
+        case ModalKind::GotoLine:
+            title = "GO TO LINE";
+            prompt = "Line #: " + modal_input_;
             text_input = true;
             break;
         default:
@@ -917,29 +1364,32 @@ void Ide::render() {
     TermSize sz = term_.size();
     int w = sz.width;
     int h = sz.height;
-    int work_h = std::max(6, h - 1);
-
-    int tree_w = show_tree_ ? std::max(18, w / 5) : 0;
-    int right_x = tree_w;
-    int right_w = w - tree_w;
-
-    int term_h = std::max(5, work_h / 4);
-    int ed_h = std::max(4, work_h - term_h);
 
     std::string frame;
     frame.reserve(static_cast<size_t>(w * h * 8));
-    frame.append("\x1b[?25l"); // Hide cursor during redraw
+    frame.append("\x1b[?25l");
 
     int cur_r = 0;
     int cur_c = 0;
     bool cur_vis = false;
 
-    if (show_tree_) {
-        render_tree(frame, 0, 0, tree_w, work_h);
+    if (screen_ == ScreenMode::Welcome) {
+        render_welcome(frame, w, h);
+    } else {
+        int work_h = std::max(6, h - 1);
+        int tree_w = show_tree_ ? std::max(18, w / 5) : 0;
+        int right_x = tree_w;
+        int right_w = w - tree_w;
+        int term_h = std::max(5, work_h / 4);
+        int ed_h = std::max(4, work_h - term_h);
+
+        if (show_tree_) {
+            render_tree(frame, 0, 0, tree_w, work_h);
+        }
+        render_editor(frame, right_x, 0, right_w, ed_h, cur_r, cur_c, cur_vis);
+        render_terminal(frame, right_x, ed_h, right_w, term_h);
+        render_status_bar(frame, h - 1, w);
     }
-    render_editor(frame, right_x, 0, right_w, ed_h, cur_r, cur_c, cur_vis);
-    render_terminal(frame, right_x, ed_h, right_w, term_h);
-    render_status_bar(frame, h - 1, w);
 
     if (modal_ != ModalKind::None) {
         render_modal(frame, w, h, cur_r, cur_c, cur_vis);

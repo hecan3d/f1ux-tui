@@ -55,6 +55,7 @@ public:
 
     void ensure_visible(int visible_rows, int visible_cols);
     void goto_line(int one_based_line);
+    bool find_next(const std::string& query, bool from_cursor_next = false);
 
     void clear_errors();
     void set_line_error(int one_based_line, const std::string& msg);

@@ -1,0 +1,4 @@
+[project]
+name = "f1ux_tui_demo"
+entry = "test.f1x"
+opt_level = 2

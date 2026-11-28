@@ -457,6 +457,34 @@ void Editor::goto_line(int one_based_line) {
     int idx = std::clamp(one_based_line - 1, 0, static_cast<int>(lines_.size()) - 1);
     cursor_row_ = idx;
     cursor_col_ = 0;
+    sel_active_ = false;
+}
+
+bool Editor::find_next(const std::string& query, bool from_cursor_next) {
+    if (query.empty() || lines_.empty()) return false;
+    int start_row = cursor_row_;
+    int start_col = cursor_col_ + (from_cursor_next ? 1 : 0);
+
+    for (int pass = 0; pass < 2; ++pass) {
+        int r_begin = (pass == 0) ? start_row : 0;
+        int r_end = (pass == 0) ? static_cast<int>(lines_.size()) : start_row + 1;
+        for (int r = r_begin; r < r_end; ++r) {
+            size_t search_from = 0;
+            if (pass == 0 && r == start_row) {
+                search_from = static_cast<size_t>(std::min(start_col, static_cast<int>(lines_[r].size())));
+            }
+            size_t pos = lines_[r].find(query, search_from);
+            if (pos != std::string::npos) {
+                sel_active_ = true;
+                sel_anchor_row_ = r;
+                sel_anchor_col_ = static_cast<int>(pos);
+                cursor_row_ = r;
+                cursor_col_ = static_cast<int>(pos + query.size());
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void Editor::clear_errors() {

@@ -12,6 +12,8 @@ add_executable(f1ux-tui
     src/editor.cpp
     src/file_tree.cpp
     src/runner.cpp
+    src/project.cpp
+    src/toolchain.cpp
     src/ide.cpp
 )
 
