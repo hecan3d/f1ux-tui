@@ -88,6 +88,9 @@ private:
     bool follow_cursor_ = true;
 
     std::vector<std::string> term_lines_;
+    std::string term_partial_line_;
+    std::string term_input_buf_;
+    bool streamed_live_ = false;
     int term_scroll_ = 0;
     std::string status_msg_;
 
@@ -168,7 +171,7 @@ private:
     void print_exit_banner(bool from_workspace) const;
     void render_tree(std::string& out, int x, int y, int w, int h);
     void render_editor(std::string& out, int x, int y, int w, int h, int& out_cursor_r, int& out_cursor_c, bool& out_cursor_vis);
-    void render_terminal(std::string& out, int x, int y, int w, int h);
+    void render_terminal(std::string& out, int x, int y, int w, int h, int& out_cursor_r, int& out_cursor_c, bool& out_cursor_vis);
     void render_status_bar(std::string& out, int y, int w);
     void render_modal(std::string& out, int screen_w, int screen_h, int& out_cursor_r, int& out_cursor_c, bool& out_cursor_vis);
 

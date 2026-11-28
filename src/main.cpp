@@ -1,10 +1,13 @@
 #include "ide.hpp"
+#include "runner.hpp"
 #include "syntax.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -50,7 +53,46 @@ static int run_self_test(const std::string& path) {
     return 0;
 }
 
+static int run_stdin_test() {
+    f1ux_tui::CommandRunner runner;
+#ifdef _WIN32
+    runner.run_async("cmd /c \"set /p X=Prompt: && call echo GOT:%X%\"", ".", false);
+#else
+    runner.run_async("printf 'Prompt: '; read X; echo \"GOT:$X\"", ".", false);
+#endif
+    std::string live;
+    for (int i = 0; i < 40; ++i) {
+        std::string chunk;
+        if (runner.poll_live_output(chunk)) live += chunk;
+        if (live.find("Prompt:") != std::string::npos) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    if (live.find("Prompt:") == std::string::npos) {
+        std::fprintf(stderr, "STDIN_TEST FAIL: did not receive prompt (got: %s)\n", live.c_str());
+        return 1;
+    }
+    runner.send_input("hello_f1ux\n");
+    f1ux_tui::CommandResult res;
+    for (int i = 0; i < 40; ++i) {
+        if (runner.poll_result(res)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    bool found = false;
+    for (const auto& ln : res.output_lines) {
+        if (ln.find("GOT:hello_f1ux") != std::string::npos) found = true;
+    }
+    if (!found) {
+        std::fprintf(stderr, "STDIN_TEST FAIL: expected GOT:hello_f1ux\n");
+        return 1;
+    }
+    std::printf("STDIN_TEST_OK exit=%d\n", res.exit_code);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--test-stdin") == 0) {
+        return run_stdin_test();
+    }
     if (argc >= 3 && std::strcmp(argv[1], "--self-test") == 0) {
         return run_self_test(argv[2]);
     }

@@ -321,13 +321,37 @@ void Ide::append_term_line(const std::string& line) {
 }
 
 void Ide::poll_runner() {
+    std::string chunk;
+    if (runner_.poll_live_output(chunk)) {
+        streamed_live_ = true;
+        for (char c : chunk) {
+            if (c == '\r') continue;
+            if (c == '\n') {
+                append_term_line(term_partial_line_);
+                term_partial_line_.clear();
+            } else {
+                term_partial_line_.push_back(c);
+            }
+        }
+        needs_redraw_ = true;
+    }
+
     CommandResult res;
     if (!runner_.poll_result(res)) return;
 
-    append_term_line("$ " + res.command);
-    for (const auto& ln : res.output_lines) {
-        append_term_line(ln);
+    if (!streamed_live_) {
+        append_term_line("$ " + res.command);
+        for (const auto& ln : res.output_lines) {
+            append_term_line(ln);
+        }
+    } else {
+        if (!term_partial_line_.empty()) {
+            append_term_line(term_partial_line_);
+            term_partial_line_.clear();
+        }
+        streamed_live_ = false;
     }
+    term_input_buf_.clear();
 
     if (installing_compiler_) {
         installing_compiler_ = false;
@@ -425,6 +449,11 @@ void Ide::action_run() {
         cmd = quoted_f1ux() + " run";
     }
     status_msg_ = "Running...";
+    term_input_buf_.clear();
+    term_partial_line_.clear();
+    streamed_live_ = false;
+    append_term_line("$ " + cmd);
+    focus_ = FocusPane::Terminal;
     runner_.run_async(cmd, project_working_dir(), false);
 }
 
@@ -436,6 +465,10 @@ void Ide::action_build_release() {
     if (!ensure_compiler_ready()) return;
 
     status_msg_ = "Building release...";
+    term_input_buf_.clear();
+    term_partial_line_.clear();
+    streamed_live_ = false;
+    append_term_line("$ " + quoted_f1ux() + " build --release");
     runner_.run_async(quoted_f1ux() + " build --release", project_working_dir(), false);
 }
 
@@ -452,6 +485,10 @@ void Ide::action_bench() {
 
     status_msg_ = "Benchmarking...";
     std::string cmd = quoted_f1ux() + " bench \"" + active_editor().file_path() + "\"";
+    term_input_buf_.clear();
+    term_partial_line_.clear();
+    streamed_live_ = false;
+    append_term_line("$ " + cmd);
     runner_.run_async(cmd, project_working_dir(), false);
 }
 
@@ -962,6 +999,36 @@ void Ide::handle_terminal_event(const KeyEvent& ev) {
         focus_ = FocusPane::Editor;
         return;
     }
+    if (runner_.is_running()) {
+        if (ev.key == Key::CtrlChar && ev.ctrl == 'C') {
+            runner_.kill_running();
+            append_term_line("^C");
+            return;
+        }
+        if (ev.key == Key::Enter) {
+            std::string line_echo = term_partial_line_.empty()
+                ? ("> " + term_input_buf_)
+                : (term_partial_line_ + term_input_buf_);
+            append_term_line(line_echo);
+            term_partial_line_.clear();
+            runner_.send_input(term_input_buf_ + "\n");
+            term_input_buf_.clear();
+            return;
+        }
+        if (ev.key == Key::Backspace) {
+            if (!term_input_buf_.empty()) {
+                while (!term_input_buf_.empty() && (static_cast<unsigned char>(term_input_buf_.back()) & 0xC0) == 0x80) {
+                    term_input_buf_.pop_back();
+                }
+                if (!term_input_buf_.empty()) term_input_buf_.pop_back();
+            }
+            return;
+        }
+        if (ev.key == Key::Char) {
+            term_input_buf_ += ev.utf8;
+            return;
+        }
+    }
     if (ev.key == Key::Up && term_scroll_ > 0) --term_scroll_;
     if (ev.key == Key::Down && term_scroll_ + 1 < static_cast<int>(term_lines_.size())) ++term_scroll_;
     if (ev.key == Key::PageUp) term_scroll_ = std::max(0, term_scroll_ - 10);
@@ -1312,7 +1379,7 @@ void Ide::render_editor(std::string& out, int x, int y, int w, int h, int& out_c
     }
 }
 
-void Ide::render_terminal(std::string& out, int x, int y, int w, int h) {
+void Ide::render_terminal(std::string& out, int x, int y, int w, int h, int& out_cursor_r, int& out_cursor_c, bool& out_cursor_vis) {
     std::string title = runner_.is_running() ? tr(lang_, MsgId::PaneTerminalRunning) : tr(lang_, MsgId::PaneTerminal);
     render_box(out, x, y, w, h, title, focus_ == FocusPane::Terminal);
 
@@ -1320,9 +1387,10 @@ void Ide::render_terminal(std::string& out, int x, int y, int w, int h) {
     int inner_h = h - 2;
     if (inner_w <= 0 || inner_h <= 0) return;
 
-    int total = static_cast<int>(term_lines_.size());
+    bool has_live_input = runner_.is_running() || !term_partial_line_.empty();
+    int total = static_cast<int>(term_lines_.size()) + (has_live_input ? 1 : 0);
     int start = std::max(0, std::min(term_scroll_, std::max(0, total - inner_h)));
-    if (term_scroll_ >= total - 1 && total > inner_h) {
+    if (term_scroll_ >= static_cast<int>(term_lines_.size()) - 1 && total > inner_h) {
         start = total - inner_h;
     }
 
@@ -1330,7 +1398,7 @@ void Ide::render_terminal(std::string& out, int x, int y, int w, int h) {
         int idx = start + row;
         Terminal::append_move(out, y + 1 + row, x + 1);
         Terminal::append_bg(out, kBgPanel.r, kBgPanel.g, kBgPanel.b);
-        if (idx < total) {
+        if (idx < static_cast<int>(term_lines_.size())) {
             const std::string& ln = term_lines_[idx];
             ColorRGB fg = kFgMain;
             if (ln.rfind("[ERR]", 0) == 0 || ln.find("error") != std::string::npos || ln.find("Error") != std::string::npos) {
@@ -1342,6 +1410,17 @@ void Ide::render_terminal(std::string& out, int x, int y, int w, int h) {
             }
             Terminal::append_fg(out, fg.r, fg.g, fg.b);
             append_utf8_substr_padded(out, ln, 0, inner_w);
+        } else if (has_live_input && idx == static_cast<int>(term_lines_.size())) {
+            std::string prompt = term_partial_line_.empty() ? "> " : term_partial_line_;
+            std::string live_line = prompt + term_input_buf_;
+            Terminal::append_fg(out, kFgF1ux.r, kFgF1ux.g, kFgF1ux.b);
+            append_utf8_substr_padded(out, live_line, 0, inner_w);
+            if (focus_ == FocusPane::Terminal && runner_.is_running() && modal_ == ModalKind::None) {
+                int cur_col = x + 1 + std::min(inner_w - 1, utf8_display_width(live_line));
+                out_cursor_r = y + 1 + row;
+                out_cursor_c = cur_col;
+                out_cursor_vis = true;
+            }
         } else {
             out.append(static_cast<size_t>(inner_w), ' ');
         }
@@ -1827,7 +1906,7 @@ void Ide::render() {
                 frame.append(static_cast<size_t>(std::max(0, right_w - 2)), ' ');
             }
         }
-        render_terminal(frame, right_x, ed_h, right_w, term_h);
+        render_terminal(frame, right_x, ed_h, right_w, term_h, cur_r, cur_c, cur_vis);
         render_status_bar(frame, h - 1, w);
     }
 
