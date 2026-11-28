@@ -4,7 +4,7 @@
 
 namespace f1ux_tui {
 
-inline constexpr const char* kAppVersion = "0.2.2";
+inline constexpr const char* kAppVersion = "0.2.3";
 
 struct UpdateInfo {
     bool checked = false;

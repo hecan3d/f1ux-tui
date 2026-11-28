@@ -133,21 +133,62 @@ Ide::~Ide() {
     }
 }
 
+void Ide::open_file_in_tab(const std::string& path) {
+    std::error_code ec;
+    fs::path canon = fs::weakly_canonical(fs::path(path), ec);
+    std::string target = ec ? path : canon.string();
+
+    for (int i = 0; i < static_cast<int>(tabs_.size()); ++i) {
+        fs::path tp = fs::weakly_canonical(fs::path(tabs_[i].file_path()), ec);
+        std::string tstr = ec ? tabs_[i].file_path() : tp.string();
+        if (tstr == target) {
+            active_tab_ = i;
+            focus_ = FocusPane::Editor;
+            follow_cursor_ = true;
+            return;
+        }
+    }
+
+    Editor ed;
+    std::string err;
+    if (fs::exists(path, ec)) {
+        if (!ed.load_file(path, err)) {
+            status_msg_ = err;
+            return;
+        }
+    } else {
+        ed.new_file(path);
+    }
+    tabs_.push_back(std::move(ed));
+    active_tab_ = static_cast<int>(tabs_.size()) - 1;
+    focus_ = FocusPane::Editor;
+    follow_cursor_ = true;
+}
+
+void Ide::close_tab(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(tabs_.size())) return;
+    tabs_.erase(tabs_.begin() + idx);
+    if (tabs_.empty()) {
+        active_tab_ = -1;
+        focus_ = FocusPane::Tree;
+    } else if (active_tab_ >= static_cast<int>(tabs_.size())) {
+        active_tab_ = static_cast<int>(tabs_.size()) - 1;
+    }
+}
+
 void Ide::open_path(const std::string& path) {
     std::error_code ec;
     fs::path p(path);
     project_ = ProjectConfig{};
+    tabs_.clear();
+    active_tab_ = -1;
 
     if (fs::is_regular_file(p, ec) && is_f1xproj_path(p)) {
         std::string err;
         if (load_f1xproj(p.string(), project_, err)) {
             tree_.set_root(project_.root_dir);
             fs::path entry_p = fs::path(project_.root_dir) / project_.entry;
-            if (fs::exists(entry_p, ec)) {
-                editor_.load_file(entry_p.string(), err);
-            } else {
-                editor_.new_file(entry_p.string());
-            }
+            open_file_in_tab(entry_p.string());
             RecentProjects::add(p.string());
             recent_projects_ = RecentProjects::load();
             status_msg_ = "Project: " + project_.name + " (" + project_.entry + ")";
@@ -160,52 +201,24 @@ void Ide::open_path(const std::string& path) {
         if (fs::exists(proj_file, ec)) {
             std::string err;
             if (load_f1xproj(proj_file.string(), project_, err)) {
-                fs::path entry_p = fs::path(project_.root_dir) / project_.entry;
-                if (fs::exists(entry_p, ec)) {
-                    editor_.load_file(entry_p.string(), err);
-                } else {
-                    editor_.new_file(entry_p.string());
-                }
-                RecentProjects::add(proj_file.string());
-                recent_projects_ = RecentProjects::load();
                 status_msg_ = "Project: " + project_.name;
             }
-        } else {
-            fs::path main_f1x = p / "src" / "main.f1x";
-            if (fs::exists(main_f1x, ec)) {
-                std::string err;
-                editor_.load_file(main_f1x.string(), err);
-            } else {
-                for (const auto& e : tree_.entries()) {
-                    if (!e.is_dir && e.is_f1ux_file) {
-                        std::string err;
-                        editor_.load_file(e.full_path, err);
-                        break;
-                    }
-                }
-            }
-            RecentProjects::add(p.string());
-            recent_projects_ = RecentProjects::load();
         }
+        RecentProjects::add(p.string());
+        recent_projects_ = RecentProjects::load();
+        focus_ = FocusPane::Tree;
     } else {
         fs::path parent = p.has_parent_path() ? p.parent_path() : fs::path(".");
         if (parent.empty()) parent = ".";
         tree_.set_root(parent.string());
+        open_file_in_tab(p.string());
         if (fs::exists(p, ec)) {
-            std::string err;
-            if (!editor_.load_file(p.string(), err)) {
-                status_msg_ = err;
-            } else {
-                RecentProjects::add(p.string());
-                recent_projects_ = RecentProjects::load();
-            }
-        } else {
-            editor_.new_file(p.string());
+            RecentProjects::add(p.string());
+            recent_projects_ = RecentProjects::load();
         }
     }
 
     screen_ = ScreenMode::Workspace;
-    focus_ = FocusPane::Editor;
     follow_cursor_ = true;
 }
 
@@ -336,9 +349,9 @@ void Ide::poll_runner() {
     }
 
     if (res.is_check) {
-        editor_.clear_errors();
+        active_editor().clear_errors();
         for (const auto& d : res.diagnostics) {
-            editor_.set_line_error(d.line, d.message);
+            active_editor().set_line_error(d.line, d.message);
         }
         if (res.exit_code == 0 && res.diagnostics.empty()) {
             status_msg_ = "Check OK (0 errors)";
@@ -362,8 +375,8 @@ void Ide::poll_runner() {
 std::string Ide::project_working_dir() const {
     if (project_.loaded && !project_.root_dir.empty()) return project_.root_dir;
     if (!tree_.root().empty()) return tree_.root();
-    if (!editor_.file_path().empty()) {
-        return fs::path(editor_.file_path()).parent_path().string();
+    if (!active_editor().file_path().empty()) {
+        return fs::path(active_editor().file_path()).parent_path().string();
     }
     return ".";
 }
@@ -374,14 +387,14 @@ bool Ide::has_project_file() const {
 }
 
 void Ide::action_save_and_check() {
-    if (editor_.file_path().empty()) {
+    if (active_editor().file_path().empty()) {
         modal_ = ModalKind::CreateFile;
         modal_input_ = "main.f1x";
         status_msg_ = "Enter filename to save";
         return;
     }
     std::string err;
-    if (!editor_.save_file(err)) {
+    if (!active_editor().save_file(err)) {
         status_msg_ = err;
         append_term_line("[ERR] " + err);
         return;
@@ -389,14 +402,14 @@ void Ide::action_save_and_check() {
     if (!ensure_compiler_ready()) return;
 
     status_msg_ = "Saved. Running f1ux check...";
-    std::string cmd = quoted_f1ux() + " check \"" + editor_.file_path() + "\"";
+    std::string cmd = quoted_f1ux() + " check \"" + active_editor().file_path() + "\"";
     runner_.run_async(cmd, project_working_dir(), true);
 }
 
 void Ide::action_run() {
-    if (!editor_.file_path().empty() && editor_.is_dirty()) {
+    if (!active_editor().file_path().empty() && active_editor().is_dirty()) {
         std::string err;
-        if (!editor_.save_file(err)) {
+        if (!active_editor().save_file(err)) {
             status_msg_ = err;
             return;
         }
@@ -406,8 +419,8 @@ void Ide::action_run() {
     std::string cmd;
     if (has_project_file()) {
         cmd = quoted_f1ux() + " run";
-    } else if (!editor_.file_path().empty()) {
-        cmd = quoted_f1ux() + " run \"" + editor_.file_path() + "\"";
+    } else if (!active_editor().file_path().empty()) {
+        cmd = quoted_f1ux() + " run \"" + active_editor().file_path() + "\"";
     } else {
         cmd = quoted_f1ux() + " run";
     }
@@ -416,9 +429,9 @@ void Ide::action_run() {
 }
 
 void Ide::action_build_release() {
-    if (!editor_.file_path().empty() && editor_.is_dirty()) {
+    if (!active_editor().file_path().empty() && active_editor().is_dirty()) {
         std::string err;
-        editor_.save_file(err);
+        active_editor().save_file(err);
     }
     if (!ensure_compiler_ready()) return;
 
@@ -427,23 +440,23 @@ void Ide::action_build_release() {
 }
 
 void Ide::action_bench() {
-    if (editor_.file_path().empty()) {
+    if (active_editor().file_path().empty()) {
         status_msg_ = "No active file for bench";
         return;
     }
-    if (editor_.is_dirty()) {
+    if (active_editor().is_dirty()) {
         std::string err;
-        editor_.save_file(err);
+        active_editor().save_file(err);
     }
     if (!ensure_compiler_ready()) return;
 
     status_msg_ = "Benchmarking...";
-    std::string cmd = quoted_f1ux() + " bench \"" + editor_.file_path() + "\"";
+    std::string cmd = quoted_f1ux() + " bench \"" + active_editor().file_path() + "\"";
     runner_.run_async(cmd, project_working_dir(), false);
 }
 
 void Ide::action_quit() {
-    if (screen_ == ScreenMode::Workspace && editor_.is_dirty()) {
+    if (screen_ == ScreenMode::Workspace && any_tab_dirty()) {
         modal_ = ModalKind::ConfirmQuit;
         modal_input_.clear();
     } else {
@@ -510,6 +523,10 @@ void Ide::handle_event(const KeyEvent& ev) {
             modal_input_.clear();
             return;
         }
+        if (ev.ctrl == 'W') {
+            if (has_open_tab()) close_tab(active_tab_);
+            return;
+        }
         if (ev.ctrl == 'B') {
             show_tree_ = !show_tree_;
             if (!show_tree_ && focus_ == FocusPane::Tree) {
@@ -519,11 +536,16 @@ void Ide::handle_event(const KeyEvent& ev) {
         }
     }
     if (ev.key == Key::F3 && !last_search_.empty()) {
-        if (!editor_.find_next(last_search_, true)) {
+        if (!active_editor().find_next(last_search_, true)) {
             status_msg_ = "Not found: " + last_search_;
         } else {
             follow_cursor_ = true;
         }
+        return;
+    }
+    if (ev.key == Key::F4 && !tabs_.empty()) {
+        active_tab_ = (active_tab_ + 1) % static_cast<int>(tabs_.size());
+        focus_ = FocusPane::Editor;
         return;
     }
     if (ev.key == Key::F5) { action_run(); return; }
@@ -589,7 +611,7 @@ void Ide::handle_welcome_event(const KeyEvent& ev) {
         activate_welcome_item(welcome_sel_);
         return;
     }
-    if (ev.key == Key::Escape && !editor_.file_path().empty()) {
+    if (ev.key == Key::Escape && !active_editor().file_path().empty()) {
         screen_ = ScreenMode::Workspace;
         return;
     }
@@ -651,7 +673,7 @@ void Ide::handle_mouse_event(const KeyEvent& ev) {
             if (delta < 0) tree_.move_up();
             else tree_.move_down();
         } else if (mx >= right_x && my < ed_h) {
-            editor_.scroll_by(delta);
+            active_editor().scroll_by(delta);
             follow_cursor_ = false;
         } else if (mx >= right_x && my >= ed_h && my < work_h) {
             term_scroll_ = std::clamp(term_scroll_ + delta, 0, std::max(0, static_cast<int>(term_lines_.size()) - 1));
@@ -677,18 +699,17 @@ void Ide::handle_mouse_event(const KeyEvent& ev) {
                     } else if (is_f1xproj_path(fs::path(e->full_path))) {
                         open_path(e->full_path);
                     } else {
-                        std::string err;
-                        if (editor_.load_file(e->full_path, err)) {
-                            status_msg_ = "Opened " + e->name;
-                            focus_ = FocusPane::Editor;
-                            follow_cursor_ = true;
-                        } else {
-                            status_msg_ = err;
-                        }
+                        open_file_in_tab(e->full_path);
+                        status_msg_ = "Opened " + e->name;
                     }
                 }
             }
         }
+        return;
+    }
+
+    if (ev.key == Key::MouseDown && mx >= right_x && my == 0) {
+        handle_tab_bar_click(mx, right_x, w - tree_w);
         return;
     }
 
@@ -697,19 +718,19 @@ void Ide::handle_mouse_event(const KeyEvent& ev) {
         return;
     }
 
-    if ((ev.key == Key::MouseDown && mx >= right_x && my < ed_h) ||
-        (ev.key == Key::MouseDrag && focus_ == FocusPane::Editor)) {
+    if (((ev.key == Key::MouseDown && mx >= right_x && my >= 1 && my < ed_h) ||
+         (ev.key == Key::MouseDrag && focus_ == FocusPane::Editor)) && has_open_tab()) {
         focus_ = FocusPane::Editor;
         int gutter_w = editor_gutter_width();
         int code_x0 = right_x + 1 + gutter_w;
-        int code_y0 = 1;
-        int rel_r = std::clamp(my - code_y0, 0, std::max(0, ed_h - 3));
+        int code_y0 = 2;
+        int rel_r = std::clamp(my - code_y0, 0, std::max(0, ed_h - 4));
         int rel_c = std::max(0, mx - code_x0);
 
-        int target_row = editor_.scroll_row() + rel_r;
-        int target_col = editor_.scroll_col() + rel_c;
+        int target_row = active_editor().scroll_row() + rel_r;
+        int target_col = active_editor().scroll_col() + rel_c;
         bool extend = (ev.key == Key::MouseDrag) || ev.shift;
-        editor_.set_cursor_pos(target_row, target_col, extend);
+        active_editor().set_cursor_pos(target_row, target_col, extend);
         follow_cursor_ = true;
         return;
     }
@@ -727,12 +748,12 @@ void Ide::handle_modal_event(const KeyEvent& ev) {
             char c = static_cast<char>(std::tolower(static_cast<unsigned char>(ev.utf8[0])));
             if (c == 'y') {
                 std::string err;
-                if (editor_.file_path().empty()) {
+                if (active_editor().file_path().empty()) {
                     modal_ = ModalKind::CreateFile;
                     modal_input_ = "main.f1x";
                     return;
                 }
-                if (editor_.save_file(err)) {
+                if (active_editor().save_file(err)) {
                     running_ = false;
                 } else {
                     status_msg_ = err;
@@ -781,9 +802,8 @@ void Ide::handle_modal_event(const KeyEvent& ev) {
         std::string out_path;
         if (modal_ == ModalKind::CreateFile) {
             if (tree_.create_file(modal_input_, out_path, err)) {
-                editor_.load_file(out_path, err);
+                open_file_in_tab(out_path);
                 status_msg_ = "Created " + fs::path(out_path).filename().string();
-                focus_ = FocusPane::Editor;
             } else {
                 status_msg_ = err;
             }
@@ -806,7 +826,7 @@ void Ide::handle_modal_event(const KeyEvent& ev) {
             }
         } else if (modal_ == ModalKind::FindText) {
             last_search_ = modal_input_;
-            if (!editor_.find_next(last_search_, false)) {
+            if (!active_editor().find_next(last_search_, false)) {
                 status_msg_ = "Not found: " + last_search_;
             } else {
                 follow_cursor_ = true;
@@ -816,7 +836,7 @@ void Ide::handle_modal_event(const KeyEvent& ev) {
             int ln = 0;
             try { ln = std::stoi(modal_input_); } catch (...) {}
             if (ln > 0) {
-                editor_.goto_line(ln);
+                active_editor().goto_line(ln);
                 follow_cursor_ = true;
                 status_msg_ = "Line " + std::to_string(ln);
             }
@@ -856,14 +876,8 @@ void Ide::handle_tree_event(const KeyEvent& ev) {
         } else if (is_f1xproj_path(fs::path(e->full_path))) {
             open_path(e->full_path);
         } else {
-            std::string err;
-            if (editor_.load_file(e->full_path, err)) {
-                status_msg_ = "Opened " + e->name;
-                focus_ = FocusPane::Editor;
-                follow_cursor_ = true;
-            } else {
-                status_msg_ = err;
-            }
+            open_file_in_tab(e->full_path);
+            status_msg_ = "Opened " + e->name;
         }
         return;
     }
@@ -889,6 +903,7 @@ void Ide::handle_tree_event(const KeyEvent& ev) {
 }
 
 void Ide::handle_editor_event(const KeyEvent& ev) {
+    if (!has_open_tab()) return;
     follow_cursor_ = true;
     TermSize sz = term_.size();
     int term_h = std::max(5, (sz.height - 1) / 4);
@@ -896,20 +911,20 @@ void Ide::handle_editor_event(const KeyEvent& ev) {
 
     if (ev.key == Key::CtrlChar) {
         if (ev.ctrl == 'A') {
-            editor_.select_all();
+            active_editor().select_all();
             return;
         }
         if (ev.ctrl == 'C') {
-            if (editor_.has_selection()) {
-                Terminal::clipboard_set(editor_.selected_text());
+            if (active_editor().has_selection()) {
+                Terminal::clipboard_set(active_editor().selected_text());
                 status_msg_ = "Copied";
             }
             return;
         }
         if (ev.ctrl == 'X') {
-            if (editor_.has_selection()) {
-                Terminal::clipboard_set(editor_.selected_text());
-                editor_.delete_selection();
+            if (active_editor().has_selection()) {
+                Terminal::clipboard_set(active_editor().selected_text());
+                active_editor().delete_selection();
                 status_msg_ = "Cut";
             }
             return;
@@ -917,7 +932,7 @@ void Ide::handle_editor_event(const KeyEvent& ev) {
         if (ev.ctrl == 'V') {
             std::string clip = Terminal::clipboard_get();
             if (!clip.empty()) {
-                editor_.insert_utf8(clip);
+                active_editor().insert_utf8(clip);
                 status_msg_ = "Pasted";
             }
             return;
@@ -925,19 +940,19 @@ void Ide::handle_editor_event(const KeyEvent& ev) {
     }
 
     switch (ev.key) {
-        case Key::Up:       editor_.move_up(ev.shift); break;
-        case Key::Down:     editor_.move_down(ev.shift); break;
-        case Key::Left:     editor_.move_left(ev.shift); break;
-        case Key::Right:    editor_.move_right(ev.shift); break;
-        case Key::Home:     editor_.move_home(ev.shift); break;
-        case Key::End:      editor_.move_end(ev.shift); break;
-        case Key::PageUp:   editor_.page_up(ed_h, ev.shift); break;
-        case Key::PageDown: editor_.page_down(ed_h, ev.shift); break;
-        case Key::Tab:      editor_.insert_tab(); break;
-        case Key::Enter:    editor_.insert_newline(); break;
-        case Key::Backspace:editor_.backspace(); break;
-        case Key::Delete:   editor_.del(); break;
-        case Key::Char:     editor_.insert_utf8(ev.utf8); break;
+        case Key::Up:       active_editor().move_up(ev.shift); break;
+        case Key::Down:     active_editor().move_down(ev.shift); break;
+        case Key::Left:     active_editor().move_left(ev.shift); break;
+        case Key::Right:    active_editor().move_right(ev.shift); break;
+        case Key::Home:     active_editor().move_home(ev.shift); break;
+        case Key::End:      active_editor().move_end(ev.shift); break;
+        case Key::PageUp:   active_editor().page_up(ed_h, ev.shift); break;
+        case Key::PageDown: active_editor().page_down(ed_h, ev.shift); break;
+        case Key::Tab:      active_editor().insert_tab(); break;
+        case Key::Enter:    active_editor().insert_newline(); break;
+        case Key::Backspace:active_editor().backspace(); break;
+        case Key::Delete:   active_editor().del(); break;
+        case Key::Char:     active_editor().insert_utf8(ev.utf8); break;
         default: break;
     }
 }
@@ -1155,7 +1170,7 @@ void Ide::render_tree(std::string& out, int x, int y, int w, int h) {
 }
 
 int Ide::editor_gutter_width() const {
-    int total_lines = editor_.line_count();
+    int total_lines = active_editor().line_count();
     int tmp = total_lines;
     int d = 0;
     while (tmp > 0) { tmp /= 10; ++d; }
@@ -1164,30 +1179,30 @@ int Ide::editor_gutter_width() const {
 }
 
 void Ide::render_editor(std::string& out, int x, int y, int w, int h, int& out_cursor_r, int& out_cursor_c, bool& out_cursor_vis) {
-    std::string title = editor_.file_name() + (editor_.is_dirty() ? " *" : "");
+    std::string title = active_editor().file_name() + (active_editor().is_dirty() ? " *" : "");
     render_box(out, x, y, w, h, title, focus_ == FocusPane::Editor);
 
     int inner_w = w - 2;
     int inner_h = h - 2;
     if (inner_w <= 6 || inner_h <= 0) return;
 
-    int total_lines = editor_.line_count();
+    int total_lines = active_editor().line_count();
     int gutter_w = editor_gutter_width();
     int digits = gutter_w - 4;
     int code_w = std::max(1, inner_w - gutter_w);
 
     if (follow_cursor_) {
-        editor_.ensure_visible(inner_h, code_w);
+        active_editor().ensure_visible(inner_h, code_w);
     }
 
-    int scroll_r = editor_.scroll_row();
-    int scroll_c = editor_.scroll_col();
-    const auto& lines = editor_.lines();
-    const auto& errors = editor_.line_errors();
-    auto ml_states = editor_.compute_multiline_states();
+    int scroll_r = active_editor().scroll_row();
+    int scroll_c = active_editor().scroll_col();
+    const auto& lines = active_editor().lines();
+    const auto& errors = active_editor().line_errors();
+    auto ml_states = active_editor().compute_multiline_states();
 
     int sel_r1 = 0, sel_c1 = 0, sel_r2 = 0, sel_c2 = 0;
-    bool has_sel = editor_.selection_range(sel_r1, sel_c1, sel_r2, sel_c2);
+    bool has_sel = active_editor().selection_range(sel_r1, sel_c1, sel_r2, sel_c2);
 
     std::vector<TokenKind> tokens;
 
@@ -1196,7 +1211,7 @@ void Ide::render_editor(std::string& out, int x, int y, int w, int h, int& out_c
         Terminal::append_move(out, y + 1 + row, x + 1);
 
         if (line_idx < total_lines) {
-            bool is_cur = (line_idx == editor_.cursor_row());
+            bool is_cur = (line_idx == active_editor().cursor_row());
             bool has_err = errors.count(line_idx + 1) > 0;
             ColorRGB row_bg = is_cur ? kBgCurLine : kBgMain;
 
@@ -1286,8 +1301,8 @@ void Ide::render_editor(std::string& out, int x, int y, int w, int h, int& out_c
     }
 
     if (focus_ == FocusPane::Editor && modal_ == ModalKind::None) {
-        int cur_screen_r = y + 1 + (editor_.cursor_row() - scroll_r);
-        int cur_screen_c = x + 1 + gutter_w + (editor_.cursor_col_chars() - scroll_c);
+        int cur_screen_r = y + 1 + (active_editor().cursor_row() - scroll_r);
+        int cur_screen_c = x + 1 + gutter_w + (active_editor().cursor_col_chars() - scroll_c);
         if (cur_screen_r >= y + 1 && cur_screen_r < y + 1 + inner_h &&
             cur_screen_c >= x + 1 + gutter_w && cur_screen_c < x + 1 + inner_w) {
             out_cursor_r = cur_screen_r;
@@ -1339,9 +1354,9 @@ void Ide::render_status_bar(std::string& out, int y, int w) {
     Terminal::append_fg(out, kFgAccent.r, kFgAccent.g, kFgAccent.b);
 
     char pos_buf[64];
-    std::snprintf(pos_buf, sizeof(pos_buf), "Ln %d, Col %d", editor_.cursor_row() + 1, editor_.cursor_col_chars() + 1);
+    std::snprintf(pos_buf, sizeof(pos_buf), "Ln %d, Col %d", active_editor().cursor_row() + 1, active_editor().cursor_col_chars() + 1);
 
-    std::string left = " " + editor_.file_name() + (editor_.is_dirty() ? "*" : "") + "  |  " + pos_buf + "  |  " + tr(lang_, MsgId::StatusIndent);
+    std::string left = " " + active_editor().file_name() + (active_editor().is_dirty() ? "*" : "") + "  |  " + pos_buf + "  |  " + tr(lang_, MsgId::StatusIndent);
     if (!status_msg_.empty()) {
         left += "  |  " + status_msg_;
     }
@@ -1695,11 +1710,82 @@ void Ide::print_exit_banner(bool from_workspace) const {
         if (pname.empty() && !tree_.root().empty()) {
             pname = fs::path(tree_.root()).filename().string();
         }
-        if (pname.empty()) pname = editor_.file_name();
+        if (pname.empty()) pname = active_editor().file_name();
         std::printf("%s%s\n", tr(lang_, MsgId::ExitProjectLabel), pname.c_str());
     }
     std::printf("%s\n\n", fact);
     std::fflush(stdout);
+}
+
+void Ide::render_tab_bar(std::string& out, int x, int y, int w) {
+    Terminal::append_move(out, y, x);
+    Terminal::append_bg(out, kBgPanel.r, kBgPanel.g, kBgPanel.b);
+    if (tabs_.empty()) {
+        out.append(static_cast<size_t>(w), ' ');
+        return;
+    }
+
+    int used = 0;
+    for (int i = 0; i < static_cast<int>(tabs_.size()) && used < w; ++i) {
+        bool act = (i == active_tab_);
+        std::string title = tabs_[i].file_name();
+        if (tabs_[i].is_dirty()) title += "*";
+        std::string label = " " + title + " × ";
+        int lw = utf8_display_width(label);
+        if (used + lw > w) {
+            int rem = w - used;
+            if (rem > 0) {
+                ColorRGB bg = act ? kBgMain : kBgPanel;
+                ColorRGB fg = act ? kFgAccent : kFgMuted;
+                Terminal::append_bg(out, bg.r, bg.g, bg.b);
+                Terminal::append_fg(out, fg.r, fg.g, fg.b);
+                append_utf8_substr_padded(out, label, 0, rem);
+                used = w;
+            }
+            break;
+        }
+        ColorRGB bg = act ? kBgMain : kBgPanel;
+        ColorRGB fg = act ? kFgAccent : kFgMuted;
+        Terminal::append_bg(out, bg.r, bg.g, bg.b);
+        Terminal::append_fg(out, fg.r, fg.g, fg.b);
+        if (act) Terminal::append_bold(out);
+        out.append(label);
+        if (act) Terminal::append_reset(out);
+        used += lw;
+        if (used < w) {
+            Terminal::append_bg(out, kBgPanel.r, kBgPanel.g, kBgPanel.b);
+            Terminal::append_fg(out, kBorderNorm.r, kBorderNorm.g, kBorderNorm.b);
+            out.append("│");
+            ++used;
+        }
+    }
+    if (used < w) {
+        Terminal::append_bg(out, kBgPanel.r, kBgPanel.g, kBgPanel.b);
+        out.append(static_cast<size_t>(w - used), ' ');
+    }
+}
+
+bool Ide::handle_tab_bar_click(int mx, int x, int w) {
+    if (tabs_.empty()) return false;
+    int col = x;
+    for (int i = 0; i < static_cast<int>(tabs_.size()) && col < x + w; ++i) {
+        std::string title = tabs_[i].file_name();
+        if (tabs_[i].is_dirty()) title += "*";
+        std::string label = " " + title + " × ";
+        int lw = utf8_display_width(label);
+        if (mx >= col && mx < col + lw) {
+            // Check if clicked on '×' near right edge of tab
+            if (mx >= col + lw - 3) {
+                close_tab(i);
+            } else {
+                active_tab_ = i;
+                focus_ = FocusPane::Editor;
+            }
+            return true;
+        }
+        col += lw + 1;
+    }
+    return false;
 }
 
 void Ide::render() {
@@ -1725,12 +1811,22 @@ void Ide::render() {
         int right_x = tree_w;
         int right_w = w - tree_w;
         int term_h = std::max(5, work_h / 4);
-        int ed_h = std::max(4, work_h - term_h);
+        int ed_h = std::max(5, work_h - term_h);
 
         if (show_tree_) {
             render_tree(frame, 0, 0, tree_w, work_h);
         }
-        render_editor(frame, right_x, 0, right_w, ed_h, cur_r, cur_c, cur_vis);
+        render_tab_bar(frame, right_x, 0, right_w);
+        if (has_open_tab()) {
+            render_editor(frame, right_x, 1, right_w, ed_h - 1, cur_r, cur_c, cur_vis);
+        } else {
+            render_box(frame, right_x, 1, right_w, ed_h - 1, "", focus_ == FocusPane::Editor);
+            Terminal::append_bg(frame, kBgMain.r, kBgMain.g, kBgMain.b);
+            for (int r = 2; r < ed_h - 1; ++r) {
+                Terminal::append_move(frame, r, right_x + 1);
+                frame.append(static_cast<size_t>(std::max(0, right_w - 2)), ' ');
+            }
+        }
         render_terminal(frame, right_x, ed_h, right_w, term_h);
         render_status_bar(frame, h - 1, w);
     }

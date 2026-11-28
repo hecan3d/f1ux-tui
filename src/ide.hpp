@@ -50,8 +50,32 @@ public:
 
 private:
     Terminal term_;
-    Editor editor_;
+    std::vector<Editor> tabs_;
+    int active_tab_ = -1;
+    Editor empty_editor_;
     FileTree tree_;
+
+    Editor& active_editor() {
+        if (active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
+            return tabs_[active_tab_];
+        }
+        return empty_editor_;
+    }
+    const Editor& active_editor() const {
+        if (active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size())) {
+            return tabs_[active_tab_];
+        }
+        return empty_editor_;
+    }
+    bool has_open_tab() const {
+        return active_tab_ >= 0 && active_tab_ < static_cast<int>(tabs_.size());
+    }
+    bool any_tab_dirty() const {
+        for (const auto& t : tabs_) {
+            if (t.is_dirty()) return true;
+        }
+        return false;
+    }
     CommandRunner runner_;
     ProjectConfig project_;
 
@@ -101,6 +125,10 @@ private:
     std::thread update_thread_;
 
     void open_path(const std::string& path);
+    void open_file_in_tab(const std::string& path);
+    void close_tab(int idx);
+    void render_tab_bar(std::string& out, int x, int y, int w);
+    bool handle_tab_bar_click(int mx, int x, int w);
     void start_update_check();
     void poll_update_check();
     void start_compiler_install();
