@@ -27,7 +27,47 @@ constexpr ColorRGB kFgErr      {248,  81,  73}; // #F85149
 constexpr ColorRGB kFgOk       { 63, 185,  80}; // #3FB950
 constexpr ColorRGB kFgF1ux     {121, 192, 255}; // #79C0FF
 
-constexpr int kWelcomeActionCount = 4;
+constexpr int kWelcomeActionCount = 5;
+
+int codepoint_display_width(uint32_t cp) {
+    if ((cp >= 0x1100 && cp <= 0x115F) ||
+        (cp >= 0x2E80 && cp <= 0x9FFF) ||
+        (cp >= 0xAC00 && cp <= 0xD7AF) ||
+        (cp >= 0xF900 && cp <= 0xFAFF) ||
+        (cp >= 0xFE10 && cp <= 0xFE19) ||
+        (cp >= 0xFE30 && cp <= 0xFE6F) ||
+        (cp >= 0xFF00 && cp <= 0xFF60) ||
+        (cp >= 0xFFE0 && cp <= 0xFFE6)) {
+        return 2;
+    }
+    return 1;
+}
+
+int utf8_display_width(const std::string& s) {
+    int w = 0;
+    size_t i = 0;
+    while (i < s.size()) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        uint32_t cp = c;
+        size_t len = 1;
+        if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            len = 2;
+            cp = ((c & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            len = 3;
+            cp = ((c & 0x0F) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
+                 (static_cast<unsigned char>(s[i + 2]) & 0x3F);
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            len = 4;
+            cp = ((c & 0x07) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
+                 ((static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) |
+                 (static_cast<unsigned char>(s[i + 3]) & 0x3F);
+        }
+        w += codepoint_display_width(cp);
+        i += len;
+    }
+    return w;
+}
 
 void append_utf8_substr_padded(std::string& out, const std::string& s, int start_char, int max_cols) {
     if (max_cols <= 0) return;
@@ -36,14 +76,26 @@ void append_utf8_substr_padded(std::string& out, const std::string& s, int start
     size_t i = byte_pos;
     while (i < s.size() && cols < max_cols) {
         unsigned char c = static_cast<unsigned char>(s[i]);
+        uint32_t cp = c;
         size_t len = 1;
-        if ((c & 0xE0) == 0xC0) len = 2;
-        else if ((c & 0xF0) == 0xE0) len = 3;
-        else if ((c & 0xF8) == 0xF0) len = 4;
-        if (i + len > s.size()) len = s.size() - i;
+        if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            len = 2;
+            cp = ((c & 0x1F) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3F);
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            len = 3;
+            cp = ((c & 0x0F) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 6) |
+                 (static_cast<unsigned char>(s[i + 2]) & 0x3F);
+        } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            len = 4;
+            cp = ((c & 0x07) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3F) << 12) |
+                 ((static_cast<unsigned char>(s[i + 2]) & 0x3F) << 6) |
+                 (static_cast<unsigned char>(s[i + 3]) & 0x3F);
+        }
+        int cw = codepoint_display_width(cp);
+        if (cols + cw > max_cols) break;
         out.append(s.data() + i, len);
         i += len;
-        ++cols;
+        cols += cw;
     }
     while (cols < max_cols) {
         out.push_back(' ');
@@ -60,6 +112,7 @@ bool is_f1xproj_path(const fs::path& p) {
 } // namespace
 
 Ide::Ide(const std::string& initial_path) {
+    lang_ = load_saved_lang();
     recent_projects_ = RecentProjects::load();
     f1ux_bin_ = Toolchain::find_f1ux_binary();
     start_update_check();
@@ -406,6 +459,11 @@ void Ide::handle_event(const KeyEvent& ev) {
         action_quit();
         return;
     }
+    if (ev.key == Key::F9) {
+        lang_ = next_lang(lang_);
+        save_lang(lang_);
+        return;
+    }
 
     if (screen_ == ScreenMode::Welcome) {
         if (ev.key == Key::MouseDown || ev.key == Key::MouseWheelUp || ev.key == Key::MouseWheelDown) {
@@ -489,6 +547,9 @@ void Ide::activate_welcome_item(int idx) {
         start_update_check();
     } else if (idx == 3) {
         start_compiler_install();
+    } else if (idx == 4) {
+        lang_ = next_lang(lang_);
+        save_lang(lang_);
     } else {
         int rec_idx = idx - kWelcomeActionCount;
         if (rec_idx >= 0 && rec_idx < static_cast<int>(recent_projects_.size())) {
@@ -904,8 +965,8 @@ void Ide::render_welcome(std::string& out, int w, int h) {
         out.append(kLogo[i]);
     }
 
-    std::string subtitle = std::string("F1UX TERMINAL IDE  v") + kAppVersion + "  //  INDUSTRIAL SYSTEMS EDITION";
-    int sub_x = std::max(0, (w - Editor::utf8_char_count(subtitle)) / 2);
+    std::string subtitle = tr(lang_, MsgId::WelcomeSubtitle);
+    int sub_x = std::max(0, (w - utf8_display_width(subtitle)) / 2);
     Terminal::append_move(out, top_y + logo_h + 1, sub_x);
     Terminal::append_fg(out, kFgMuted.r, kFgMuted.g, kFgMuted.b);
     out.append(subtitle);
@@ -915,10 +976,11 @@ void Ide::render_welcome(std::string& out, int w, int h) {
     int menu_y = top_y + logo_h + 3;
 
     const char* actions[kWelcomeActionCount] = {
-        " [+] Create New F1ux Project ",
-        " [>] Open Project / .f1xproj / File ",
-        " [R] Check for Updates ",
-        " [I] Install / Build f1ux Compiler (GitHub) "
+        tr(lang_, MsgId::BtnCreateProject),
+        tr(lang_, MsgId::BtnOpenPath),
+        tr(lang_, MsgId::BtnCheckUpdates),
+        tr(lang_, MsgId::BtnInstallCompiler),
+        tr(lang_, MsgId::BtnLanguage)
     };
 
     for (int i = 0; i < kWelcomeActionCount; ++i) {
@@ -939,13 +1001,13 @@ void Ide::render_welcome(std::string& out, int w, int h) {
     int rec_header_y = menu_y + kWelcomeActionCount + 1;
     Terminal::append_move(out, rec_header_y, box_x);
     Terminal::append_fg(out, kFgMuted.r, kFgMuted.g, kFgMuted.b);
-    out.append("RECENT PROJECTS:");
+    out.append(tr(lang_, MsgId::RecentProjects));
 
     int rec_y = rec_header_y + 1;
     if (recent_projects_.empty()) {
         Terminal::append_move(out, rec_y, box_x);
         Terminal::append_fg(out, kFgMuted.r, kFgMuted.g, kFgMuted.b);
-        out.append("  (no recent projects yet)");
+        out.append(tr(lang_, MsgId::NoRecentProjects));
     } else {
         for (int i = 0; i < static_cast<int>(recent_projects_.size()); ++i) {
             if (rec_y + i >= h - 4) break;
@@ -967,13 +1029,13 @@ void Ide::render_welcome(std::string& out, int w, int h) {
     Terminal::append_bg(out, kBgMain.r, kBgMain.g, kBgMain.b);
     if (installing_compiler_) {
         Terminal::append_fg(out, kFgAccent.r, kFgAccent.g, kFgAccent.b);
-        out.append("Compiler: installing/building from hecan3d/f1ux...");
+        out.append(tr(lang_, MsgId::CompilerInstalling));
     } else if (!f1ux_bin_.empty()) {
         Terminal::append_fg(out, kFgOk.r, kFgOk.g, kFgOk.b);
-        out.append("Compiler: " + f1ux_bin_);
+        out.append(std::string(tr(lang_, MsgId::CompilerFound)) + f1ux_bin_);
     } else {
         Terminal::append_fg(out, kFgErr.r, kFgErr.g, kFgErr.b);
-        out.append("Compiler: NOT FOUND (select Install above to clone & build)");
+        out.append(tr(lang_, MsgId::CompilerNotFound));
     }
 
     Terminal::append_move(out, info_y + 1, box_x);
@@ -990,8 +1052,7 @@ void Ide::render_welcome(std::string& out, int w, int h) {
     Terminal::append_move(out, h - 1, 0);
     Terminal::append_bg(out, kBgStatus.r, kBgStatus.g, kBgStatus.b);
     Terminal::append_fg(out, kFgMuted.r, kFgMuted.g, kFgMuted.b);
-    std::string hint = " Up/Down/Click: Select  |  Enter: Open  |  Ctrl+Q: Quit ";
-    append_utf8_substr_padded(out, hint, 0, w);
+    append_utf8_substr_padded(out, tr(lang_, MsgId::WelcomeHint), 0, w);
 }
 
 void Ide::render_box(std::string& out, int x, int y, int w, int h, const std::string& title, bool active) {
@@ -1005,7 +1066,7 @@ void Ide::render_box(std::string& out, int x, int y, int w, int h, const std::st
     out.append("┌");
     int inner_w = w - 2;
     std::string label = title.empty() ? "" : (" " + title + " ");
-    int label_chars = Editor::utf8_char_count(label);
+    int label_chars = utf8_display_width(label);
     if (label_chars > inner_w) label.clear(), label_chars = 0;
 
     if (label_chars > 0) {
@@ -1036,7 +1097,7 @@ void Ide::render_box(std::string& out, int x, int y, int w, int h, const std::st
 }
 
 void Ide::render_tree(std::string& out, int x, int y, int w, int h) {
-    std::string title = project_.loaded ? ("PROJECT: " + project_.name) : "PROJECT";
+    std::string title = project_.loaded ? (std::string(tr(lang_, MsgId::PaneProject)) + ": " + project_.name) : tr(lang_, MsgId::PaneProject);
     render_box(out, x, y, w, h, title, focus_ == FocusPane::Tree);
     int inner_w = w - 2;
     int inner_h = h - 2;
@@ -1220,7 +1281,7 @@ void Ide::render_editor(std::string& out, int x, int y, int w, int h, int& out_c
 }
 
 void Ide::render_terminal(std::string& out, int x, int y, int w, int h) {
-    std::string title = runner_.is_running() ? "TERMINAL / DIAGNOSTICS [RUNNING]" : "TERMINAL / DIAGNOSTICS";
+    std::string title = runner_.is_running() ? tr(lang_, MsgId::PaneTerminalRunning) : tr(lang_, MsgId::PaneTerminal);
     render_box(out, x, y, w, h, title, focus_ == FocusPane::Terminal);
 
     int inner_w = w - 2;
@@ -1263,14 +1324,14 @@ void Ide::render_status_bar(std::string& out, int y, int w) {
     char pos_buf[64];
     std::snprintf(pos_buf, sizeof(pos_buf), "Ln %d, Col %d", editor_.cursor_row() + 1, editor_.cursor_col_chars() + 1);
 
-    std::string left = " " + editor_.file_name() + (editor_.is_dirty() ? "*" : "") + "  |  " + pos_buf + "  |  INDENT: 4 SPACES";
+    std::string left = " " + editor_.file_name() + (editor_.is_dirty() ? "*" : "") + "  |  " + pos_buf + "  |  " + tr(lang_, MsgId::StatusIndent);
     if (!status_msg_.empty()) {
         left += "  |  " + status_msg_;
     }
 
-    std::string right = "^S Check  F5 Run  F6 Rel  F7 Bench  ^F Find  ^H Home  ^Q Quit ";
-    int left_chars = Editor::utf8_char_count(left);
-    int right_chars = Editor::utf8_char_count(right);
+    std::string right = tr(lang_, MsgId::StatusHint);
+    int left_chars = utf8_display_width(left);
+    int right_chars = utf8_display_width(right);
 
     if (left_chars + right_chars + 1 <= w) {
         out.append(left);
@@ -1295,45 +1356,45 @@ void Ide::render_modal(std::string& out, int screen_w, int screen_h, int& out_cu
 
     switch (modal_) {
         case ModalKind::ConfirmQuit:
-            title = "UNSAVED CHANGES";
-            prompt = "Save changes before exit? [Y]es / [N]o / [Esc] Cancel";
+            title = tr(lang_, MsgId::ModalUnsavedTitle);
+            prompt = tr(lang_, MsgId::ModalUnsavedPrompt);
             break;
         case ModalKind::InstallCompiler:
-            title = "COMPILER NOT FOUND";
-            prompt = "Clone & build f1ux from GitHub? [Y]es / [N]o";
+            title = tr(lang_, MsgId::ModalNoCompilerTitle);
+            prompt = tr(lang_, MsgId::ModalNoCompilerPrompt);
             break;
         case ModalKind::ConfirmDelete:
-            title = "DELETE";
-            prompt = "Delete selected item? [Y]es / [N]o";
+            title = tr(lang_, MsgId::ModalDeleteTitle);
+            prompt = tr(lang_, MsgId::ModalDeletePrompt);
             break;
         case ModalKind::CreateFile:
-            title = "NEW FILE";
-            prompt = "Name: " + modal_input_;
+            title = tr(lang_, MsgId::ModalNewFileTitle);
+            prompt = std::string(tr(lang_, MsgId::PromptName)) + modal_input_;
             text_input = true;
             break;
         case ModalKind::RenameFile:
-            title = "RENAME";
-            prompt = "New name: " + modal_input_;
+            title = tr(lang_, MsgId::ModalRenameTitle);
+            prompt = std::string(tr(lang_, MsgId::PromptNewName)) + modal_input_;
             text_input = true;
             break;
         case ModalKind::CreateProject:
-            title = "CREATE PROJECT";
-            prompt = "Project dir: " + modal_input_;
+            title = tr(lang_, MsgId::ModalCreateProjTitle);
+            prompt = std::string(tr(lang_, MsgId::PromptProjDir)) + modal_input_;
             text_input = true;
             break;
         case ModalKind::OpenPath:
-            title = "OPEN PROJECT / FILE";
-            prompt = "Path: " + modal_input_;
+            title = tr(lang_, MsgId::ModalOpenPathTitle);
+            prompt = std::string(tr(lang_, MsgId::PromptPath)) + modal_input_;
             text_input = true;
             break;
         case ModalKind::FindText:
-            title = "FIND";
-            prompt = "Search: " + modal_input_;
+            title = tr(lang_, MsgId::ModalFindTitle);
+            prompt = std::string(tr(lang_, MsgId::PromptSearch)) + modal_input_;
             text_input = true;
             break;
         case ModalKind::GotoLine:
-            title = "GO TO LINE";
-            prompt = "Line #: " + modal_input_;
+            title = tr(lang_, MsgId::ModalGotoTitle);
+            prompt = std::string(tr(lang_, MsgId::PromptLineNum)) + modal_input_;
             text_input = true;
             break;
         default:
@@ -1351,7 +1412,7 @@ void Ide::render_modal(std::string& out, int screen_w, int screen_h, int& out_cu
     append_utf8_substr_padded(out, prompt, 0, mw - 4);
 
     if (text_input) {
-        int col = mx + 2 + Editor::utf8_char_count(prompt);
+        int col = mx + 2 + utf8_display_width(prompt);
         if (col < mx + mw - 1) {
             out_cursor_r = my + 2;
             out_cursor_c = col;

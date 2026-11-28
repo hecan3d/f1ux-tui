@@ -2,6 +2,7 @@
 
 #include "editor.hpp"
 #include "file_tree.hpp"
+#include "i18n.hpp"
 #include "project.hpp"
 #include "runner.hpp"
 #include "terminal.hpp"
@@ -55,6 +56,7 @@ private:
 
     ScreenMode screen_ = ScreenMode::Welcome;
     FocusPane focus_ = FocusPane::Editor;
+    Lang lang_ = Lang::En;
     bool show_tree_ = true;
     bool running_ = true;
     bool needs_redraw_ = true;
