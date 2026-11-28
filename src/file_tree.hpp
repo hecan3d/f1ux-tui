@@ -28,6 +28,7 @@ public:
 
     void move_up();
     void move_down();
+    void select_index(int idx);
     void ensure_visible(int visible_rows);
 
     const TreeEntry* current_entry() const;

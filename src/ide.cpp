@@ -246,6 +246,13 @@ void Ide::handle_event(const KeyEvent& ev) {
         return;
     }
 
+    if (ev.key == Key::MouseDown || ev.key == Key::MouseDrag ||
+        ev.key == Key::MouseUp || ev.key == Key::MouseWheelUp ||
+        ev.key == Key::MouseWheelDown) {
+        handle_mouse_event(ev);
+        return;
+    }
+
     // Global shortcuts
     if (ev.key == Key::CtrlChar) {
         if (ev.ctrl == 'Q') { action_quit(); return; }
@@ -276,6 +283,91 @@ void Ide::handle_event(const KeyEvent& ev) {
         case FocusPane::Tree:     handle_tree_event(ev); break;
         case FocusPane::Editor:   handle_editor_event(ev); break;
         case FocusPane::Terminal: handle_terminal_event(ev); break;
+    }
+}
+
+void Ide::handle_mouse_event(const KeyEvent& ev) {
+    TermSize sz = term_.size();
+    int w = sz.width;
+    int h = sz.height;
+    int work_h = std::max(6, h - 1);
+    int tree_w = show_tree_ ? std::max(18, w / 5) : 0;
+    int right_x = tree_w;
+    int right_w = w - tree_w;
+    int term_h = std::max(5, work_h / 4);
+    int ed_h = std::max(4, work_h - term_h);
+
+    int mx = ev.mouse_x;
+    int my = ev.mouse_y;
+
+    // Scroll wheel
+    if (ev.key == Key::MouseWheelUp || ev.key == Key::MouseWheelDown) {
+        int delta = (ev.key == Key::MouseWheelUp) ? -3 : 3;
+        if (show_tree_ && mx < tree_w && my < work_h) {
+            if (delta < 0) tree_.move_up();
+            else tree_.move_down();
+        } else if (mx >= right_x && my < ed_h) {
+            editor_.scroll_by(delta);
+            follow_cursor_ = false;
+        } else if (mx >= right_x && my >= ed_h && my < work_h) {
+            term_scroll_ = std::clamp(term_scroll_ + delta, 0, std::max(0, static_cast<int>(term_lines_.size()) - 1));
+        }
+        return;
+    }
+
+    if (ev.key == Key::MouseUp) {
+        return;
+    }
+
+    // Click in Tree
+    if (ev.key == Key::MouseDown && show_tree_ && mx < tree_w && my < work_h) {
+        focus_ = FocusPane::Tree;
+        int inner_row = my - 1;
+        if (inner_row >= 0 && inner_row < work_h - 2) {
+            int idx = tree_.scroll() + inner_row;
+            if (idx >= 0 && idx < static_cast<int>(tree_.entries().size())) {
+                tree_.select_index(idx);
+                const TreeEntry* e = tree_.current_entry();
+                if (e) {
+                    if (e->is_dir) {
+                        tree_.toggle_expand_selected();
+                    } else {
+                        std::string err;
+                        if (editor_.load_file(e->full_path, err)) {
+                            status_msg_ = "Opened " + e->name;
+                            focus_ = FocusPane::Editor;
+                        } else {
+                            status_msg_ = err;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Click in Terminal
+    if (ev.key == Key::MouseDown && mx >= right_x && my >= ed_h && my < work_h) {
+        focus_ = FocusPane::Terminal;
+        return;
+    }
+
+    // Click or Drag in Editor
+    if ((ev.key == Key::MouseDown && mx >= right_x && my < ed_h) ||
+        (ev.key == Key::MouseDrag && focus_ == FocusPane::Editor)) {
+        focus_ = FocusPane::Editor;
+        int gutter_w = editor_gutter_width();
+        int code_x0 = right_x + 1 + gutter_w;
+        int code_y0 = 1;
+        int rel_r = std::clamp(my - code_y0, 0, std::max(0, ed_h - 3));
+        int rel_c = std::max(0, mx - code_x0);
+
+        int target_row = editor_.scroll_row() + rel_r;
+        int target_col = editor_.scroll_col() + rel_c;
+        bool extend = (ev.key == Key::MouseDrag) || ev.shift;
+        editor_.set_cursor_pos(target_row, target_col, extend);
+        follow_cursor_ = true;
+        return;
     }
 }
 
@@ -411,19 +503,50 @@ void Ide::handle_tree_event(const KeyEvent& ev) {
 }
 
 void Ide::handle_editor_event(const KeyEvent& ev) {
+    follow_cursor_ = true;
     TermSize sz = term_.size();
     int term_h = std::max(5, (sz.height - 1) / 4);
     int ed_h = std::max(5, (sz.height - 1) - term_h) - 2;
 
+    if (ev.key == Key::CtrlChar) {
+        if (ev.ctrl == 'A') {
+            editor_.select_all();
+            return;
+        }
+        if (ev.ctrl == 'C') {
+            if (editor_.has_selection()) {
+                Terminal::clipboard_set(editor_.selected_text());
+                status_msg_ = "Copied";
+            }
+            return;
+        }
+        if (ev.ctrl == 'X') {
+            if (editor_.has_selection()) {
+                Terminal::clipboard_set(editor_.selected_text());
+                editor_.delete_selection();
+                status_msg_ = "Cut";
+            }
+            return;
+        }
+        if (ev.ctrl == 'V') {
+            std::string clip = Terminal::clipboard_get();
+            if (!clip.empty()) {
+                editor_.insert_utf8(clip);
+                status_msg_ = "Pasted";
+            }
+            return;
+        }
+    }
+
     switch (ev.key) {
-        case Key::Up:       editor_.move_up(); break;
-        case Key::Down:     editor_.move_down(); break;
-        case Key::Left:     editor_.move_left(); break;
-        case Key::Right:    editor_.move_right(); break;
-        case Key::Home:     editor_.move_home(); break;
-        case Key::End:      editor_.move_end(); break;
-        case Key::PageUp:   editor_.page_up(ed_h); break;
-        case Key::PageDown: editor_.page_down(ed_h); break;
+        case Key::Up:       editor_.move_up(ev.shift); break;
+        case Key::Down:     editor_.move_down(ev.shift); break;
+        case Key::Left:     editor_.move_left(ev.shift); break;
+        case Key::Right:    editor_.move_right(ev.shift); break;
+        case Key::Home:     editor_.move_home(ev.shift); break;
+        case Key::End:      editor_.move_end(ev.shift); break;
+        case Key::PageUp:   editor_.page_up(ed_h, ev.shift); break;
+        case Key::PageDown: editor_.page_down(ed_h, ev.shift); break;
         case Key::Tab:      editor_.insert_tab(); break;
         case Key::Enter:    editor_.insert_newline(); break;
         case Key::Backspace:editor_.backspace(); break;
@@ -528,6 +651,15 @@ void Ide::render_tree(std::string& out, int x, int y, int w, int h) {
     }
 }
 
+int Ide::editor_gutter_width() const {
+    int total_lines = editor_.line_count();
+    int tmp = total_lines;
+    int d = 0;
+    while (tmp > 0) { tmp /= 10; ++d; }
+    int digits = std::max(3, d);
+    return 2 + digits + 2;
+}
+
 void Ide::render_editor(std::string& out, int x, int y, int w, int h, int& out_cursor_r, int& out_cursor_c, bool& out_cursor_vis) {
     std::string title = editor_.file_name() + (editor_.is_dirty() ? " *" : "");
     render_box(out, x, y, w, h, title, focus_ == FocusPane::Editor);
@@ -537,22 +669,22 @@ void Ide::render_editor(std::string& out, int x, int y, int w, int h, int& out_c
     if (inner_w <= 6 || inner_h <= 0) return;
 
     int total_lines = editor_.line_count();
-    int digits = 3;
-    int tmp = total_lines;
-    int d = 0;
-    while (tmp > 0) { tmp /= 10; ++d; }
-    digits = std::max(3, d);
-    // Gutter: [marker 1][space 1][line_num digits][space 1][sep 1]
-    int gutter_w = 2 + digits + 2;
+    int gutter_w = editor_gutter_width();
+    int digits = gutter_w - 4;
     int code_w = std::max(1, inner_w - gutter_w);
 
-    editor_.ensure_visible(inner_h, code_w);
+    if (follow_cursor_) {
+        editor_.ensure_visible(inner_h, code_w);
+    }
 
     int scroll_r = editor_.scroll_row();
     int scroll_c = editor_.scroll_col();
     const auto& lines = editor_.lines();
     const auto& errors = editor_.line_errors();
     auto ml_states = editor_.compute_multiline_states();
+
+    int sel_r1 = 0, sel_c1 = 0, sel_r2 = 0, sel_c2 = 0;
+    bool has_sel = editor_.selection_range(sel_r1, sel_c1, sel_r2, sel_c2);
 
     std::vector<TokenKind> tokens;
 
@@ -588,7 +720,7 @@ void Ide::render_editor(std::string& out, int x, int y, int w, int h, int& out_c
             Terminal::append_fg(out, kBorderNorm.r, kBorderNorm.g, kBorderNorm.b);
             out.append("│");
 
-            // Code line with syntax highlighting
+            // Code line with syntax highlighting and selection
             const std::string& ln = lines[line_idx];
             highlight_f1ux_line(ln, ml_states[line_idx], tokens);
 
@@ -596,8 +728,28 @@ void Ide::render_editor(std::string& out, int x, int y, int w, int h, int& out_c
             int cols = 0;
             size_t i = byte_pos;
             TokenKind prev_kind = static_cast<TokenKind>(255);
+            bool prev_sel = false;
+            Terminal::append_bg(out, row_bg.r, row_bg.g, row_bg.b);
 
             while (i < ln.size() && cols < code_w) {
+                bool in_sel = false;
+                if (has_sel) {
+                    if (line_idx > sel_r1 && line_idx < sel_r2) {
+                        in_sel = true;
+                    } else if (line_idx == sel_r1 && line_idx == sel_r2) {
+                        in_sel = (static_cast<int>(i) >= sel_c1 && static_cast<int>(i) < sel_c2);
+                    } else if (line_idx == sel_r1) {
+                        in_sel = (static_cast<int>(i) >= sel_c1);
+                    } else if (line_idx == sel_r2) {
+                        in_sel = (static_cast<int>(i) < sel_c2);
+                    }
+                }
+                if (in_sel != prev_sel) {
+                    ColorRGB cbg = in_sel ? kBgSelect : row_bg;
+                    Terminal::append_bg(out, cbg.r, cbg.g, cbg.b);
+                    prev_sel = in_sel;
+                }
+
                 TokenKind tk = (i < tokens.size()) ? tokens[i] : TokenKind::Normal;
                 if (tk != prev_kind) {
                     ColorRGB fg = token_color(tk);
@@ -615,6 +767,11 @@ void Ide::render_editor(std::string& out, int x, int y, int w, int h, int& out_c
                 ++cols;
             }
             if (cols < code_w) {
+                bool tail_sel = has_sel && (line_idx >= sel_r1 && line_idx < sel_r2);
+                if (tail_sel != prev_sel) {
+                    ColorRGB cbg = tail_sel ? kBgSelect : row_bg;
+                    Terminal::append_bg(out, cbg.r, cbg.g, cbg.b);
+                }
                 out.append(static_cast<size_t>(code_w - cols), ' ');
             }
         } else {

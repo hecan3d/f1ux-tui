@@ -34,7 +34,12 @@ enum class Key {
     F11,
     F12,
     CtrlChar,
-    Resize
+    Resize,
+    MouseDown,
+    MouseDrag,
+    MouseUp,
+    MouseWheelUp,
+    MouseWheelDown
 };
 
 struct KeyEvent {
@@ -43,6 +48,9 @@ struct KeyEvent {
     char ctrl = 0;    // Uppercase letter 'A'..'Z' when key == Key::CtrlChar
     bool shift = false;
     bool alt = false;
+    int mouse_x = 0;
+    int mouse_y = 0;
+    int mouse_btn = 0;
 };
 
 struct TermSize {
@@ -72,6 +80,9 @@ public:
     static void append_bold(std::string& out);
     static bool supports_truecolor();
 
+    static void clipboard_set(const std::string& text);
+    static std::string clipboard_get();
+
 private:
     bool initialized_ = false;
 #ifdef _WIN32
@@ -82,6 +93,7 @@ private:
     uint32_t orig_out_cp_ = 0;
     uint32_t orig_in_cp_ = 0;
     uint16_t high_surrogate_ = 0;
+    bool left_btn_down_ = false;
 #else
     struct TermiosState;
     TermiosState* orig_termios_ = nullptr;

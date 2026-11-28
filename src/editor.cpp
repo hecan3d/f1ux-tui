@@ -21,6 +21,7 @@ void Editor::new_file(const std::string& path) {
     scroll_row_ = 0;
     scroll_col_ = 0;
     dirty_ = false;
+    sel_active_ = false;
     line_errors_.clear();
 }
 
@@ -52,6 +53,7 @@ bool Editor::load_file(const std::string& path, std::string& err_msg) {
     scroll_row_ = 0;
     scroll_col_ = 0;
     dirty_ = false;
+    sel_active_ = false;
     line_errors_.clear();
     return true;
 }
@@ -132,7 +134,101 @@ void Editor::clamp_cursor_col() {
     }
 }
 
-void Editor::move_up() {
+void Editor::begin_or_update_selection(bool extend_sel) {
+    if (extend_sel) {
+        if (!sel_active_) {
+            sel_active_ = true;
+            sel_anchor_row_ = cursor_row_;
+            sel_anchor_col_ = cursor_col_;
+        }
+    } else {
+        sel_active_ = false;
+    }
+}
+
+void Editor::clear_selection() {
+    sel_active_ = false;
+}
+
+bool Editor::has_selection() const {
+    return sel_active_ && (sel_anchor_row_ != cursor_row_ || sel_anchor_col_ != cursor_col_);
+}
+
+void Editor::select_all() {
+    sel_active_ = true;
+    sel_anchor_row_ = 0;
+    sel_anchor_col_ = 0;
+    cursor_row_ = static_cast<int>(lines_.size()) - 1;
+    cursor_col_ = static_cast<int>(lines_.back().size());
+}
+
+bool Editor::selection_range(int& r1, int& c1, int& r2, int& c2) const {
+    if (!has_selection()) return false;
+    if (sel_anchor_row_ < cursor_row_ ||
+        (sel_anchor_row_ == cursor_row_ && sel_anchor_col_ <= cursor_col_)) {
+        r1 = sel_anchor_row_;
+        c1 = sel_anchor_col_;
+        r2 = cursor_row_;
+        c2 = cursor_col_;
+    } else {
+        r1 = cursor_row_;
+        c1 = cursor_col_;
+        r2 = sel_anchor_row_;
+        c2 = sel_anchor_col_;
+    }
+    return true;
+}
+
+std::string Editor::selected_text() const {
+    int r1, c1, r2, c2;
+    if (!selection_range(r1, c1, r2, c2)) return {};
+    if (r1 == r2) {
+        return lines_[r1].substr(static_cast<size_t>(c1), static_cast<size_t>(c2 - c1));
+    }
+    std::string out = lines_[r1].substr(static_cast<size_t>(c1));
+    for (int r = r1 + 1; r < r2; ++r) {
+        out.push_back('\n');
+        out += lines_[r];
+    }
+    out.push_back('\n');
+    out += lines_[r2].substr(0, static_cast<size_t>(c2));
+    return out;
+}
+
+void Editor::delete_selection() {
+    int r1, c1, r2, c2;
+    if (!selection_range(r1, c1, r2, c2)) {
+        sel_active_ = false;
+        return;
+    }
+    if (r1 == r2) {
+        lines_[r1].erase(static_cast<size_t>(c1), static_cast<size_t>(c2 - c1));
+    } else {
+        std::string tail = lines_[r2].substr(static_cast<size_t>(c2));
+        lines_[r1].erase(static_cast<size_t>(c1));
+        lines_[r1] += tail;
+        lines_.erase(lines_.begin() + r1 + 1, lines_.begin() + r2 + 1);
+    }
+    cursor_row_ = r1;
+    cursor_col_ = c1;
+    sel_active_ = false;
+    dirty_ = true;
+}
+
+void Editor::set_cursor_pos(int row, int char_col, bool extend_sel) {
+    begin_or_update_selection(extend_sel);
+    if (lines_.empty()) return;
+    cursor_row_ = std::clamp(row, 0, static_cast<int>(lines_.size()) - 1);
+    cursor_col_ = static_cast<int>(utf8_byte_offset(lines_[cursor_row_], std::max(0, char_col)));
+}
+
+void Editor::scroll_by(int delta_rows) {
+    int max_scroll = std::max(0, static_cast<int>(lines_.size()) - 1);
+    scroll_row_ = std::clamp(scroll_row_ + delta_rows, 0, max_scroll);
+}
+
+void Editor::move_up(bool extend_sel) {
+    begin_or_update_selection(extend_sel);
     if (cursor_row_ > 0) {
         int target_char = cursor_col_chars();
         --cursor_row_;
@@ -140,7 +236,8 @@ void Editor::move_up() {
     }
 }
 
-void Editor::move_down() {
+void Editor::move_down(bool extend_sel) {
+    begin_or_update_selection(extend_sel);
     if (cursor_row_ + 1 < static_cast<int>(lines_.size())) {
         int target_char = cursor_col_chars();
         ++cursor_row_;
@@ -148,7 +245,8 @@ void Editor::move_down() {
     }
 }
 
-void Editor::move_left() {
+void Editor::move_left(bool extend_sel) {
+    begin_or_update_selection(extend_sel);
     if (cursor_col_ > 0) {
         --cursor_col_;
         const std::string& ln = lines_[cursor_row_];
@@ -161,7 +259,8 @@ void Editor::move_left() {
     }
 }
 
-void Editor::move_right() {
+void Editor::move_right(bool extend_sel) {
+    begin_or_update_selection(extend_sel);
     const std::string& ln = lines_[cursor_row_];
     if (cursor_col_ < static_cast<int>(ln.size())) {
         ++cursor_col_;
@@ -175,7 +274,8 @@ void Editor::move_right() {
     }
 }
 
-void Editor::move_home() {
+void Editor::move_home(bool extend_sel) {
+    begin_or_update_selection(extend_sel);
     const std::string& ln = lines_[cursor_row_];
     int first_non_space = 0;
     while (first_non_space < static_cast<int>(ln.size()) && ln[first_non_space] == ' ') {
@@ -188,17 +288,20 @@ void Editor::move_home() {
     }
 }
 
-void Editor::move_end() {
+void Editor::move_end(bool extend_sel) {
+    begin_or_update_selection(extend_sel);
     cursor_col_ = static_cast<int>(lines_[cursor_row_].size());
 }
 
-void Editor::page_up(int visible_rows) {
+void Editor::page_up(int visible_rows, bool extend_sel) {
+    begin_or_update_selection(extend_sel);
     int target_char = cursor_col_chars();
     cursor_row_ = std::max(0, cursor_row_ - std::max(1, visible_rows - 1));
     cursor_col_ = static_cast<int>(utf8_byte_offset(lines_[cursor_row_], target_char));
 }
 
-void Editor::page_down(int visible_rows) {
+void Editor::page_down(int visible_rows, bool extend_sel) {
+    begin_or_update_selection(extend_sel);
     int target_char = cursor_col_chars();
     cursor_row_ = std::min(static_cast<int>(lines_.size()) - 1, cursor_row_ + std::max(1, visible_rows - 1));
     cursor_col_ = static_cast<int>(utf8_byte_offset(lines_[cursor_row_], target_char));
@@ -206,9 +309,29 @@ void Editor::page_down(int visible_rows) {
 
 void Editor::insert_utf8(const std::string& utf8) {
     if (utf8.empty()) return;
-    lines_[cursor_row_].insert(static_cast<size_t>(cursor_col_), utf8);
-    cursor_col_ += static_cast<int>(utf8.size());
-    dirty_ = true;
+    if (has_selection()) {
+        delete_selection();
+    } else {
+        sel_active_ = false;
+    }
+    for (size_t i = 0; i < utf8.size();) {
+        if (utf8[i] == '\r') {
+            ++i;
+            continue;
+        }
+        if (utf8[i] == '\n') {
+            insert_newline();
+            ++i;
+            continue;
+        }
+        size_t nl = utf8.find_first_of("\r\n", i);
+        std::string chunk = (nl == std::string::npos) ? utf8.substr(i) : utf8.substr(i, nl - i);
+        lines_[cursor_row_].insert(static_cast<size_t>(cursor_col_), chunk);
+        cursor_col_ += static_cast<int>(chunk.size());
+        dirty_ = true;
+        if (nl == std::string::npos) break;
+        i = nl;
+    }
 }
 
 void Editor::insert_tab() {
@@ -216,6 +339,11 @@ void Editor::insert_tab() {
 }
 
 void Editor::insert_newline() {
+    if (has_selection()) {
+        delete_selection();
+    } else {
+        sel_active_ = false;
+    }
     std::string& cur = lines_[cursor_row_];
     std::string before = cur.substr(0, static_cast<size_t>(cursor_col_));
     std::string after = cur.substr(static_cast<size_t>(cursor_col_));
@@ -243,6 +371,11 @@ void Editor::insert_newline() {
 }
 
 void Editor::backspace() {
+    if (has_selection()) {
+        delete_selection();
+        return;
+    }
+    sel_active_ = false;
     if (cursor_col_ > 0) {
         std::string& ln = lines_[cursor_row_];
         // Smart 4-space dedent: if all characters left of cursor are spaces
@@ -280,6 +413,11 @@ void Editor::backspace() {
 }
 
 void Editor::del() {
+    if (has_selection()) {
+        delete_selection();
+        return;
+    }
+    sel_active_ = false;
     std::string& ln = lines_[cursor_row_];
     if (cursor_col_ < static_cast<int>(ln.size())) {
         int next = cursor_col_ + 1;

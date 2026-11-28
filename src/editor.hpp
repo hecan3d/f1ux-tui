@@ -28,14 +28,24 @@ public:
     int scroll_row() const { return scroll_row_; }
     int scroll_col() const { return scroll_col_; }
 
-    void move_up();
-    void move_down();
-    void move_left();
-    void move_right();
-    void move_home();
-    void move_end();
-    void page_up(int visible_rows);
-    void page_down(int visible_rows);
+    void move_up(bool extend_sel = false);
+    void move_down(bool extend_sel = false);
+    void move_left(bool extend_sel = false);
+    void move_right(bool extend_sel = false);
+    void move_home(bool extend_sel = false);
+    void move_end(bool extend_sel = false);
+    void page_up(int visible_rows, bool extend_sel = false);
+    void page_down(int visible_rows, bool extend_sel = false);
+
+    void set_cursor_pos(int row, int char_col, bool extend_sel);
+    void scroll_by(int delta_rows);
+
+    bool has_selection() const;
+    void clear_selection();
+    void select_all();
+    bool selection_range(int& r1, int& c1, int& r2, int& c2) const;
+    std::string selected_text() const;
+    void delete_selection();
 
     void insert_utf8(const std::string& utf8);
     void insert_tab();
@@ -64,8 +74,12 @@ private:
     int scroll_row_ = 0;
     int scroll_col_ = 0; // char column offset
     bool dirty_ = false;
+    bool sel_active_ = false;
+    int sel_anchor_row_ = 0;
+    int sel_anchor_col_ = 0; // byte index
     std::unordered_map<int, std::string> line_errors_; // 1-based line -> error
 
+    void begin_or_update_selection(bool extend_sel);
     void clamp_cursor_col();
 };
 

@@ -54,9 +54,9 @@ bool Terminal::init() {
     DWORD out_mode = 0;
     if (GetConsoleMode(h_in_, &in_mode)) {
         orig_in_mode_ = in_mode;
-        // Use ReadConsoleInputW with raw input; disable QuickEdit & Echo/LineInput
+        // Use ReadConsoleInputW with raw input; disable QuickEdit & Echo/LineInput, enable mouse
         in_mode &= ~(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_QUICK_EDIT_MODE);
-        in_mode |= ENABLE_WINDOW_INPUT | ENABLE_EXTENDED_FLAGS;
+        in_mode |= ENABLE_WINDOW_INPUT | ENABLE_MOUSE_INPUT | ENABLE_EXTENDED_FLAGS;
         SetConsoleMode(h_in_, in_mode);
     }
     if (GetConsoleMode(h_out_, &out_mode)) {
@@ -89,15 +89,23 @@ bool Terminal::init() {
     sigaction(SIGWINCH, &sa, nullptr);
 #endif
 
-    // Enter alternate screen buffer and hide cursor
+    // Enter alternate screen buffer, enable SGR mouse tracking, hide cursor
+#ifdef _WIN32
     write_frame("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+#else
+    write_frame("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?25l\x1b[2J\x1b[H");
+#endif
     initialized_ = true;
     return true;
 }
 
 void Terminal::shutdown() {
     if (!initialized_) return;
+#ifdef _WIN32
     write_frame("\x1b[0m\x1b[?25h\x1b[?1049l");
+#else
+    write_frame("\x1b[0m\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l");
+#endif
 
 #ifdef _WIN32
     if (h_in_ && h_in_ != INVALID_HANDLE_VALUE) {
@@ -177,6 +185,38 @@ bool Terminal::poll_event(KeyEvent& ev, int timeout_ms) {
         if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) {
             ev.key = Key::Resize;
             return true;
+        }
+        if (rec.EventType == MOUSE_EVENT) {
+            const MOUSE_EVENT_RECORD& me = rec.Event.MouseEvent;
+            ev.mouse_x = me.dwMousePosition.X;
+            ev.mouse_y = me.dwMousePosition.Y;
+            ev.shift = (me.dwControlKeyState & SHIFT_PRESSED) != 0;
+
+            if (me.dwEventFlags & MOUSE_WHEELED) {
+                int16_t delta = static_cast<int16_t>(HIWORD(me.dwButtonState));
+                ev.key = (delta > 0) ? Key::MouseWheelUp : Key::MouseWheelDown;
+                return true;
+            }
+            bool now_left = (me.dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) != 0;
+            if (me.dwEventFlags == 0) {
+                if (now_left && !left_btn_down_) {
+                    left_btn_down_ = true;
+                    ev.key = Key::MouseDown;
+                    ev.mouse_btn = 0;
+                    return true;
+                }
+                if (!now_left && left_btn_down_) {
+                    left_btn_down_ = false;
+                    ev.key = Key::MouseUp;
+                    ev.mouse_btn = 0;
+                    return true;
+                }
+            } else if ((me.dwEventFlags & MOUSE_MOVED) && now_left) {
+                ev.key = Key::MouseDrag;
+                ev.mouse_btn = 0;
+                return true;
+            }
+            continue;
         }
         if (rec.EventType != KEY_EVENT || !rec.Event.KeyEvent.bKeyDown) {
             continue;
@@ -290,13 +330,38 @@ bool Terminal::poll_event(KeyEvent& ev, int timeout_ms) {
             ev.key = Key::Escape;
             return true;
         }
-        char seq[8]{};
+        char seq[32]{};
         ssize_t n = read(STDIN_FILENO, seq, sizeof(seq) - 1);
         if (n <= 0) {
             ev.key = Key::Escape;
             return true;
         }
         if (seq[0] == '[') {
+            if (seq[1] == '<') {
+                // SGR mouse: [<b;x;yM or [<b;x;ym
+                int b = 0, x = 0, y = 0;
+                char term_ch = 0;
+                if (std::sscanf(seq + 2, "%d;%d;%d%c", &b, &x, &y, &term_ch) == 4) {
+                    ev.mouse_x = (x > 0) ? (x - 1) : 0;
+                    ev.mouse_y = (y > 0) ? (y - 1) : 0;
+                    ev.shift = (b & 4) != 0;
+                    if (b == 64) { ev.key = Key::MouseWheelUp; return true; }
+                    if (b == 65) { ev.key = Key::MouseWheelDown; return true; }
+                    if ((b & 32) && (b & 3) == 0) { ev.key = Key::MouseDrag; ev.mouse_btn = 0; return true; }
+                    if (term_ch == 'M' && (b & 3) == 0) { ev.key = Key::MouseDown; ev.mouse_btn = 0; return true; }
+                    if (term_ch == 'm' && (b & 3) == 0) { ev.key = Key::MouseUp; ev.mouse_btn = 0; return true; }
+                }
+                return false;
+            }
+            if (seq[1] == '1' && seq[2] == ';' && seq[3] == '2') {
+                ev.shift = true;
+                if (seq[4] == 'A') { ev.key = Key::Up; return true; }
+                if (seq[4] == 'B') { ev.key = Key::Down; return true; }
+                if (seq[4] == 'C') { ev.key = Key::Right; return true; }
+                if (seq[4] == 'D') { ev.key = Key::Left; return true; }
+                if (seq[4] == 'H') { ev.key = Key::Home; return true; }
+                if (seq[4] == 'F') { ev.key = Key::End; return true; }
+            }
             if (seq[1] == 'A') { ev.key = Key::Up; return true; }
             if (seq[1] == 'B') { ev.key = Key::Down; return true; }
             if (seq[1] == 'C') { ev.key = Key::Right; return true; }
@@ -434,6 +499,96 @@ void Terminal::append_reset(std::string& out) {
 
 void Terminal::append_bold(std::string& out) {
     out.append("\x1b[1m");
+}
+
+namespace {
+std::string& internal_clipboard() {
+    static std::string buf;
+    return buf;
+}
+} // namespace
+
+void Terminal::clipboard_set(const std::string& text) {
+    internal_clipboard() = text;
+#ifdef _WIN32
+    if (OpenClipboard(nullptr)) {
+        EmptyClipboard();
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+        if (wlen > 0) {
+            HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, static_cast<size_t>(wlen + 1) * sizeof(wchar_t));
+            if (hmem) {
+                wchar_t* dst = static_cast<wchar_t*>(GlobalLock(hmem));
+                if (dst) {
+                    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), dst, wlen);
+                    dst[wlen] = L'\0';
+                    GlobalUnlock(hmem);
+                    SetClipboardData(CF_UNICODETEXT, hmem);
+                } else {
+                    GlobalFree(hmem);
+                }
+            }
+        }
+        CloseClipboard();
+    }
+#elif defined(__APPLE__)
+    FILE* p = popen("pbcopy", "w");
+    if (p) {
+        fwrite(text.data(), 1, text.size(), p);
+        pclose(p);
+    }
+#else
+    FILE* p = popen("xclip -selection clipboard 2>/dev/null || xsel --clipboard --input 2>/dev/null", "w");
+    if (p) {
+        fwrite(text.data(), 1, text.size(), p);
+        pclose(p);
+    }
+#endif
+}
+
+std::string Terminal::clipboard_get() {
+#ifdef _WIN32
+    if (OpenClipboard(nullptr)) {
+        HANDLE hdata = GetClipboardData(CF_UNICODETEXT);
+        if (hdata) {
+            const wchar_t* src = static_cast<const wchar_t*>(GlobalLock(hdata));
+            if (src) {
+                int len = WideCharToMultiByte(CP_UTF8, 0, src, -1, nullptr, 0, nullptr, nullptr);
+                std::string res;
+                if (len > 1) {
+                    res.resize(static_cast<size_t>(len - 1));
+                    WideCharToMultiByte(CP_UTF8, 0, src, -1, res.data(), len - 1, nullptr, nullptr);
+                }
+                GlobalUnlock(hdata);
+                CloseClipboard();
+                return res;
+            }
+        }
+        CloseClipboard();
+    }
+#elif defined(__APPLE__)
+    FILE* p = popen("pbpaste", "r");
+    if (p) {
+        std::string res;
+        char buf[1024];
+        while (size_t n = fread(buf, 1, sizeof(buf), p)) {
+            res.append(buf, n);
+        }
+        pclose(p);
+        if (!res.empty()) return res;
+    }
+#else
+    FILE* p = popen("xclip -o -selection clipboard 2>/dev/null || xsel --clipboard --output 2>/dev/null", "r");
+    if (p) {
+        std::string res;
+        char buf[1024];
+        while (size_t n = fread(buf, 1, sizeof(buf), p)) {
+            res.append(buf, n);
+        }
+        pclose(p);
+        if (!res.empty()) return res;
+    }
+#endif
+    return internal_clipboard();
 }
 
 } // namespace f1ux_tui

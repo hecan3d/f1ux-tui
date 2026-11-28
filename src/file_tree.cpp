@@ -92,6 +92,12 @@ void FileTree::move_down() {
     if (selected_ + 1 < static_cast<int>(entries_.size())) ++selected_;
 }
 
+void FileTree::select_index(int idx) {
+    if (idx >= 0 && idx < static_cast<int>(entries_.size())) {
+        selected_ = idx;
+    }
+}
+
 void FileTree::ensure_visible(int visible_rows) {
     if (visible_rows < 1) visible_rows = 1;
     if (selected_ < scroll_) {

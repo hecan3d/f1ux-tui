@@ -40,6 +40,7 @@ private:
     bool show_tree_ = true;
     bool running_ = true;
     bool needs_redraw_ = true;
+    bool follow_cursor_ = true;
 
     std::vector<std::string> term_lines_;
     int term_scroll_ = 0;
@@ -50,9 +51,12 @@ private:
 
     void handle_event(const KeyEvent& ev);
     void handle_modal_event(const KeyEvent& ev);
+    void handle_mouse_event(const KeyEvent& ev);
     void handle_tree_event(const KeyEvent& ev);
     void handle_editor_event(const KeyEvent& ev);
     void handle_terminal_event(const KeyEvent& ev);
+
+    int editor_gutter_width() const;
 
     void action_save_and_check();
     void action_run();
