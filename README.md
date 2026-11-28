@@ -17,6 +17,18 @@ Fast, zero-dependency C++20 terminal IDE for the **F1ux** programming language.
   - `F1` — Cycle pane focus
   - `Ctrl+Q` — Quit (prompts if unsaved)
 
+## Quick Install
+
+**Linux / macOS:**
+```sh
+curl -fsSL https://raw.githubusercontent.com/hecan3d/f1ux-tui/main/install.sh | sh
+```
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/hecan3d/f1ux-tui/main/install.ps1 | iex
+```
+
 ## Build
 
 ```sh
