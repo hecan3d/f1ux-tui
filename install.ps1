@@ -1,4 +1,15 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
+
+Write-Host @"
+  ███████╗ ██╗ ██╗   ██╗ ██╗  ██╗
+  ██╔════╝███║ ██║   ██║ ╚██╗██╔╝
+  █████╗  ╚██║ ██║   ██║  ╚███╔╝ 
+  ██╔══╝   ██║ ██║   ██║  ██╔██╗ 
+  ██║      ██║ ╚██████╔╝ ██╔╝ ██╗
+  ╚═╝      ╚═╝  ╚═════╝  ╚═╝  ╚═╝
+        f1ux-tui installer
+"@ -ForegroundColor DarkYellow
+Write-Host ""
 
 $Repo = "hecan3d/f1ux-tui"
 $Asset = "f1ux-tui-windows-x86_64.exe"
