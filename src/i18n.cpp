@@ -184,6 +184,26 @@ const char* tr(Lang lang, MsgId id) {
             if (lang == Lang::Ru) return "Строка №: ";
             if (lang == Lang::Zh) return "行号: ";
             return "Line #: ";
+
+        case MsgId::FileBrowserTitle:
+            if (lang == Lang::Ru) return "ВЫБОР ПРОЕКТА / ФАЙЛА";
+            if (lang == Lang::Zh) return "选择项目 / 文件";
+            return "OPEN PROJECT / FILE";
+
+        case MsgId::FileBrowserOpenDir:
+            if (lang == Lang::Ru) return "[Открыть текущую папку как проект]";
+            if (lang == Lang::Zh) return "[将当前目录作为项目打开]";
+            return "[Open current folder as project]";
+
+        case MsgId::FileBrowserHint:
+            if (lang == Lang::Ru) return " Enter/Клик: Открыть  |  Backspace: Вверх  |  O: Открыть папку  |  Esc: Назад ";
+            if (lang == Lang::Zh) return " Enter/点击: 打开  |  Backspace: 上级  |  O: 打开当前目录  |  Esc: 返回 ";
+            return " Enter/Click: Open  |  Backspace: Up  |  O: Open Dir  |  Esc: Back ";
+
+        case MsgId::ExitProjectLabel:
+            if (lang == Lang::Ru) return "Проект: ";
+            if (lang == Lang::Zh) return "项目: ";
+            return "Project: ";
     }
     return "";
 }

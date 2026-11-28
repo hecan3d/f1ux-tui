@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <ctime>
 #include <filesystem>
 
 namespace fs = std::filesystem;
@@ -294,6 +295,7 @@ int Ide::run() {
     }
 
     term_.shutdown();
+    print_exit_banner(screen_ == ScreenMode::Workspace);
     return 0;
 }
 
@@ -474,6 +476,15 @@ void Ide::handle_event(const KeyEvent& ev) {
         return;
     }
 
+    if (screen_ == ScreenMode::FileBrowser) {
+        if (ev.key == Key::MouseDown || ev.key == Key::MouseWheelUp || ev.key == Key::MouseWheelDown) {
+            handle_browser_mouse(ev);
+            return;
+        }
+        handle_browser_event(ev);
+        return;
+    }
+
     if (ev.key == Key::MouseDown || ev.key == Key::MouseDrag ||
         ev.key == Key::MouseUp || ev.key == Key::MouseWheelUp ||
         ev.key == Key::MouseWheelDown) {
@@ -541,8 +552,14 @@ void Ide::activate_welcome_item(int idx) {
         modal_ = ModalKind::CreateProject;
         modal_input_ = "my_f1ux_app";
     } else if (idx == 1) {
-        modal_ = ModalKind::OpenPath;
-        modal_input_.clear();
+        std::string start = ".";
+        if (!recent_projects_.empty()) {
+            std::error_code ec;
+            fs::path rp(recent_projects_[0]);
+            if (fs::is_directory(rp, ec)) start = rp.string();
+            else if (rp.has_parent_path() && fs::is_directory(rp.parent_path(), ec)) start = rp.parent_path().string();
+        }
+        open_file_browser(start);
     } else if (idx == 2) {
         start_update_check();
     } else if (idx == 3) {
@@ -1421,6 +1438,270 @@ void Ide::render_modal(std::string& out, int screen_w, int screen_h, int& out_cu
     }
 }
 
+void Ide::open_file_browser(const std::string& start_dir) {
+    fb_return_screen_ = screen_;
+    std::error_code ec;
+    fs::path p = fs::weakly_canonical(fs::path(start_dir.empty() ? "." : start_dir), ec);
+    fb_dir_ = ec ? fs::current_path(ec).string() : p.string();
+    if (fb_dir_.empty()) fb_dir_ = ".";
+    fb_sel_ = 0;
+    fb_scroll_ = 0;
+    refresh_file_browser();
+    screen_ = ScreenMode::FileBrowser;
+}
+
+void Ide::refresh_file_browser() {
+    fb_entries_.clear();
+    fb_entries_.push_back({tr(lang_, MsgId::FileBrowserOpenDir), fb_dir_, true, false, true, false});
+
+    std::error_code ec;
+    fs::path cur(fb_dir_);
+    if (cur.has_parent_path() && cur.parent_path() != cur) {
+        fb_entries_.push_back({".. (parent)", cur.parent_path().string(), true, true, false, false});
+    }
+
+    std::vector<BrowserEntry> dirs;
+    std::vector<BrowserEntry> files;
+    fs::directory_iterator it(cur, fs::directory_options::skip_permission_denied, ec);
+    if (!ec) {
+        for (const auto& de : it) {
+            std::string name = de.path().filename().string();
+            if (name == "." || name == "..") continue;
+            std::error_code tec;
+            bool is_d = de.is_directory(tec);
+            if (is_d) {
+                dirs.push_back({name, de.path().string(), true, false, false, false});
+            } else {
+                bool is_f = FileTree::is_f1ux_filename(name);
+                files.push_back({name, de.path().string(), false, false, false, is_f});
+            }
+        }
+    }
+    auto by_name = [](const BrowserEntry& a, const BrowserEntry& b) {
+        if (a.is_f1ux != b.is_f1ux) return a.is_f1ux > b.is_f1ux;
+        return a.name < b.name;
+    };
+    std::sort(dirs.begin(), dirs.end(), by_name);
+    std::sort(files.begin(), files.end(), by_name);
+    for (auto& d : dirs) fb_entries_.push_back(std::move(d));
+    for (auto& f : files) fb_entries_.push_back(std::move(f));
+
+    if (fb_sel_ >= static_cast<int>(fb_entries_.size())) {
+        fb_sel_ = std::max(0, static_cast<int>(fb_entries_.size()) - 1);
+    }
+}
+
+void Ide::activate_browser_item(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(fb_entries_.size())) return;
+    const auto& e = fb_entries_[idx];
+    if (e.is_open_current) {
+        open_path(fb_dir_);
+        return;
+    }
+    if (e.is_dir) {
+        fb_dir_ = e.full_path;
+        fb_sel_ = 0;
+        fb_scroll_ = 0;
+        refresh_file_browser();
+        return;
+    }
+    open_path(e.full_path);
+}
+
+void Ide::handle_browser_event(const KeyEvent& ev) {
+    if (ev.key == Key::Escape) {
+        screen_ = fb_return_screen_;
+        return;
+    }
+    if (ev.key == Key::Up) {
+        if (fb_sel_ > 0) --fb_sel_;
+        return;
+    }
+    if (ev.key == Key::Down) {
+        if (fb_sel_ + 1 < static_cast<int>(fb_entries_.size())) ++fb_sel_;
+        return;
+    }
+    if (ev.key == Key::PageUp) {
+        fb_sel_ = std::max(0, fb_sel_ - 10);
+        return;
+    }
+    if (ev.key == Key::PageDown) {
+        fb_sel_ = std::min(std::max(0, static_cast<int>(fb_entries_.size()) - 1), fb_sel_ + 10);
+        return;
+    }
+    if (ev.key == Key::Backspace) {
+        std::error_code ec;
+        fs::path cur(fb_dir_);
+        if (cur.has_parent_path() && cur.parent_path() != cur) {
+            fb_dir_ = cur.parent_path().string();
+            fb_sel_ = 0;
+            fb_scroll_ = 0;
+            refresh_file_browser();
+        }
+        return;
+    }
+    if (ev.key == Key::Enter) {
+        activate_browser_item(fb_sel_);
+        return;
+    }
+    if (ev.key == Key::Char && (ev.utf8 == "o" || ev.utf8 == "O")) {
+        open_path(fb_dir_);
+        return;
+    }
+}
+
+void Ide::handle_browser_mouse(const KeyEvent& ev) {
+    TermSize sz = term_.size();
+    int bw = std::min(84, sz.width - 4);
+    int bh = std::max(10, sz.height - 4);
+    int bx = (sz.width - bw) / 2;
+    int by = (sz.height - bh) / 2;
+    int list_y0 = by + 3;
+    int list_h = std::max(1, bh - 5);
+
+    if (ev.key == Key::MouseWheelUp) {
+        fb_sel_ = std::max(0, fb_sel_ - 2);
+        return;
+    }
+    if (ev.key == Key::MouseWheelDown) {
+        fb_sel_ = std::min(std::max(0, static_cast<int>(fb_entries_.size()) - 1), fb_sel_ + 2);
+        return;
+    }
+    if (ev.key == Key::MouseDown) {
+        if (ev.mouse_x >= bx && ev.mouse_x < bx + bw &&
+            ev.mouse_y >= list_y0 && ev.mouse_y < list_y0 + list_h) {
+            int idx = fb_scroll_ + (ev.mouse_y - list_y0);
+            if (idx >= 0 && idx < static_cast<int>(fb_entries_.size())) {
+                fb_sel_ = idx;
+                activate_browser_item(idx);
+            }
+        }
+    }
+}
+
+void Ide::render_browser(std::string& out, int w, int h) {
+    Terminal::append_bg(out, kBgMain.r, kBgMain.g, kBgMain.b);
+    for (int r = 0; r < h; ++r) {
+        Terminal::append_move(out, r, 0);
+        out.append(static_cast<size_t>(w), ' ');
+    }
+
+    int bw = std::min(84, w - 4);
+    int bh = std::max(10, h - 4);
+    int bx = (w - bw) / 2;
+    int by = (h - bh) / 2;
+
+    render_box(out, bx, by, bw, bh, tr(lang_, MsgId::FileBrowserTitle), true);
+
+    int inner_w = bw - 2;
+    Terminal::append_move(out, by + 1, bx + 1);
+    Terminal::append_bg(out, kBgStatus.r, kBgStatus.g, kBgStatus.b);
+    Terminal::append_fg(out, kFgAccent.r, kFgAccent.g, kFgAccent.b);
+    append_utf8_substr_padded(out, " " + fb_dir_, 0, inner_w);
+
+    Terminal::append_move(out, by + 2, bx + 1);
+    Terminal::append_bg(out, kBgPanel.r, kBgPanel.g, kBgPanel.b);
+    Terminal::append_fg(out, kBorderNorm.r, kBorderNorm.g, kBorderNorm.b);
+    for (int i = 0; i < inner_w; ++i) out.append("─");
+
+    int list_h = std::max(1, bh - 5);
+    if (fb_sel_ < fb_scroll_) fb_scroll_ = fb_sel_;
+    if (fb_sel_ >= fb_scroll_ + list_h) fb_scroll_ = fb_sel_ - list_h + 1;
+
+    for (int r = 0; r < list_h; ++r) {
+        int idx = fb_scroll_ + r;
+        Terminal::append_move(out, by + 3 + r, bx + 1);
+        if (idx < static_cast<int>(fb_entries_.size())) {
+            const auto& e = fb_entries_[idx];
+            bool sel = (idx == fb_sel_);
+            ColorRGB bg = sel ? kBgSelect : kBgPanel;
+            ColorRGB fg = kFgMain;
+            if (e.is_open_current) fg = kFgOk;
+            else if (e.is_dir) fg = kFgAccent;
+            else if (e.is_f1ux) fg = kFgF1ux;
+            else fg = kFgMuted;
+
+            Terminal::append_bg(out, bg.r, bg.g, bg.b);
+            Terminal::append_fg(out, fg.r, fg.g, fg.b);
+            std::string prefix = sel ? "▸ " : "  ";
+            if (!e.is_open_current && !e.is_parent) {
+                prefix += e.is_dir ? "▸ " : (e.is_f1ux ? "◆ " : "  ");
+            }
+            append_utf8_substr_padded(out, prefix + e.name, 0, inner_w);
+        } else {
+            Terminal::append_bg(out, kBgPanel.r, kBgPanel.g, kBgPanel.b);
+            out.append(static_cast<size_t>(inner_w), ' ');
+        }
+    }
+
+    Terminal::append_move(out, h - 1, 0);
+    Terminal::append_bg(out, kBgStatus.r, kBgStatus.g, kBgStatus.b);
+    Terminal::append_fg(out, kFgMuted.r, kFgMuted.g, kFgMuted.b);
+    append_utf8_substr_padded(out, tr(lang_, MsgId::FileBrowserHint), 0, w);
+}
+
+void Ide::print_exit_banner(bool from_workspace) const {
+    static const char* kLogo[] = {
+        "  ███████╗ ██╗ ██╗   ██╗ ██╗  ██╗",
+        "  ██╔════╝███║ ██║   ██║ ╚██╗██╔╝",
+        "  █████╗  ╚██║ ██║   ██║  ╚███╔╝ ",
+        "  ██╔══╝   ██║ ██║   ██║  ██╔██╗ ",
+        "  ██║      ██║ ╚██████╔╝ ██╔╝ ██╗",
+        "  ╚═╝      ╚═╝  ╚═════╝  ╚═╝  ╚═╝"
+    };
+    static const char* kFactsEn[] = {
+        "Fact: F1ux compiles straight to native x86-64 machine code with zero garbage collection.",
+        "Fact: F1ux uses strict 4-space indentation — curly braces {} and tabs are syntax errors.",
+        "Fact: In F1ux, struct pointer fields are accessed with '.' directly (no '->' operator).",
+        "Fact: F1ux has built-in 32-byte aligned AVX2/FMA tensors with compile-time shape checks.",
+        "Fact: mem.Arena in F1ux gives O(1) bump allocation and O(1) reset for real-time loops.",
+        "Fact: F1ux supports bare-metal & Linux kernel development via --kernel-mode and syscall().",
+        "Fact: F1ux v1.1 includes tagged enum + exhaustive match, defer, and inline asm(...).",
+        "Fact: F1ux ships an integrated GPU-batched 2D/3D/UI engine in the stdlib gfx module."
+    };
+    static const char* kFactsRu[] = {
+        "Факт: F1ux компилируется напрямую в нативный x86-64 машинный код без сборщика мусора.",
+        "Факт: В F1ux строгие 4-пробельные отступы — фигурные скобки {} и табы запрещены.",
+        "Факт: В F1ux поля через указатель на структуру читаются точкой '.' (без '->').",
+        "Факт: В F1ux встроенные AVX2/FMA тензоры с выравниванием 32 байта и проверкой форм на компиляции.",
+        "Факт: mem.Arena в F1ux даёт аллокацию и сброс за O(1) для реалтайма и игр.",
+        "Факт: F1ux умеет собирать код под bare-metal и ядро Linux через --kernel-mode и syscall().",
+        "Факт: В F1ux v1.1 есть enum + исчерпывающий match, defer и встроенный asm(...).",
+        "Факт: В стандартной библиотеке F1ux встроен GPU-ускоренный 2D/3D/UI движок gfx."
+    };
+    static const char* kFactsZh[] = {
+        "冷知识: F1ux 直接编译为原生 x86-64 机器码，零垃圾回收 (Zero-GC)。",
+        "冷知识: F1ux 强制使用 4 空格缩进，不允许使用花括号 {} 和 Tab 制表符。",
+        "冷知识: 在 F1ux 中，结构体指针字段直接用 '.' 访问，没有 '->' 运算符。",
+        "冷知识: F1ux 内置 32 字节对齐的 AVX2/FMA 张量，并在编译期检查形状。",
+        "冷知识: F1ux 的 mem.Arena 提供 O(1) 线性分配与 O(1) 整体释放。",
+        "冷知识: F1ux 支持通过 --kernel-mode 和 syscall() 进行裸机与 Linux 内核开发。",
+        "冷知识: F1ux v1.1 支持带标签的 enum + 穷尽 match、defer 和内联 asm(...)。",
+        "冷知识: F1ux 标准库内置基于 GPU 批处理的 2D/3D/UI 引擎 gfx。"
+    };
+
+    const int n_facts = static_cast<int>(sizeof(kFactsEn) / sizeof(kFactsEn[0]));
+    unsigned int seed = static_cast<unsigned int>(std::time(nullptr));
+    int idx = static_cast<int>(seed % static_cast<unsigned int>(n_facts));
+    const char* fact = (lang_ == Lang::Ru) ? kFactsRu[idx] : (lang_ == Lang::Zh ? kFactsZh[idx] : kFactsEn[idx]);
+
+    std::printf("\n");
+    for (int i = 0; i < 6; ++i) {
+        std::printf("%s\n", kLogo[i]);
+    }
+    std::printf("f1ux-tui v%s\n", kAppVersion);
+    if (from_workspace) {
+        std::string pname = project_.loaded ? project_.name : "";
+        if (pname.empty() && !tree_.root().empty()) {
+            pname = fs::path(tree_.root()).filename().string();
+        }
+        if (pname.empty()) pname = editor_.file_name();
+        std::printf("%s%s\n", tr(lang_, MsgId::ExitProjectLabel), pname.c_str());
+    }
+    std::printf("%s\n\n", fact);
+    std::fflush(stdout);
+}
+
 void Ide::render() {
     TermSize sz = term_.size();
     int w = sz.width;
@@ -1436,6 +1717,8 @@ void Ide::render() {
 
     if (screen_ == ScreenMode::Welcome) {
         render_welcome(frame, w, h);
+    } else if (screen_ == ScreenMode::FileBrowser) {
+        render_browser(frame, w, h);
     } else {
         int work_h = std::max(6, h - 1);
         int tree_w = show_tree_ ? std::max(18, w / 5) : 0;

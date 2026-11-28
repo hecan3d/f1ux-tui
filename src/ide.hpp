@@ -18,6 +18,7 @@ namespace f1ux_tui {
 
 enum class ScreenMode {
     Welcome = 0,
+    FileBrowser,
     Workspace
 };
 
@@ -74,6 +75,21 @@ private:
     std::vector<std::string> recent_projects_;
     int welcome_sel_ = 0;
 
+    // File browser state
+    struct BrowserEntry {
+        std::string name;
+        std::string full_path;
+        bool is_dir = false;
+        bool is_parent = false;
+        bool is_open_current = false;
+        bool is_f1ux = false;
+    };
+    std::string fb_dir_;
+    std::vector<BrowserEntry> fb_entries_;
+    int fb_sel_ = 0;
+    int fb_scroll_ = 0;
+    ScreenMode fb_return_screen_ = ScreenMode::Welcome;
+
     // Toolchain & Updates
     std::string f1ux_bin_;
     bool installing_compiler_ = false;
@@ -94,6 +110,8 @@ private:
     void handle_event(const KeyEvent& ev);
     void handle_welcome_event(const KeyEvent& ev);
     void handle_welcome_mouse(const KeyEvent& ev);
+    void handle_browser_event(const KeyEvent& ev);
+    void handle_browser_mouse(const KeyEvent& ev);
     void handle_modal_event(const KeyEvent& ev);
     void handle_mouse_event(const KeyEvent& ev);
     void handle_tree_event(const KeyEvent& ev);
@@ -113,7 +131,13 @@ private:
 
     void render();
     void render_welcome(std::string& out, int w, int h);
+    void render_browser(std::string& out, int w, int h);
     void render_box(std::string& out, int x, int y, int w, int h, const std::string& title, bool active);
+
+    void open_file_browser(const std::string& start_dir);
+    void refresh_file_browser();
+    void activate_browser_item(int idx);
+    void print_exit_banner(bool from_workspace) const;
     void render_tree(std::string& out, int x, int y, int w, int h);
     void render_editor(std::string& out, int x, int y, int w, int h, int& out_cursor_r, int& out_cursor_c, bool& out_cursor_vis);
     void render_terminal(std::string& out, int x, int y, int w, int h);

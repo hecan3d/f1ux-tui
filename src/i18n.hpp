@@ -45,7 +45,11 @@ enum class MsgId {
     PromptProjDir,
     PromptPath,
     PromptSearch,
-    PromptLineNum
+    PromptLineNum,
+    FileBrowserTitle,
+    FileBrowserOpenDir,
+    FileBrowserHint,
+    ExitProjectLabel
 };
 
 const char* tr(Lang lang, MsgId id);
